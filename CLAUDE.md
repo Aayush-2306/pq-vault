@@ -103,10 +103,9 @@ Single crate. Create modules only when the phase that needs them starts.
   `WRONGPASS invalid username-password pair or user is disabled.`, so a wrong username and a
   wrong password look the same. Passwords are held in `Zeroizing<String>` and never logged.
   Tests build the config in code (lookup closure), not from real env vars.
-- **Auth gate:** before AUTH, every command gets `NOAUTH Authentication required.`, including
-  unknown ones, so nothing about the allowlist is revealed. Exceptions: `AUTH`, `QUIT`, and
-  `HELLO`, which always gets `NOPROTO unsupported protocol version` so RESP3 clients fall back
-  to RESP2.
+- **Auth gate:** NOAUTH for everything except AUTH, QUIT and HELLO (→ NOPROTO). Unknown
+  commands get NOAUTH too, so an unauthenticated client learns nothing about the allowlist;
+  NOPROTO makes RESP3 clients fall back to RESP2.
 
 ## Phases
 

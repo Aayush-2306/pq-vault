@@ -50,6 +50,13 @@ fn to_text(digits: &[u8]) -> String {
     digits.iter().map(|d| char::from(b'0' + d)).collect()
 }
 
+/// `payload` followed by its Verhoeff check digit, as text.
+pub fn with_verhoeff(payload: &[u8]) -> String {
+    let mut d = payload.to_vec();
+    d.push(verhoeff_check_digit(payload));
+    to_text(&d)
+}
+
 /// 12 digits, first 2–9, valid Verhoeff check digit.
 pub fn aadhaar(rng: &mut Rng) -> String {
     let mut d = vec![2 + rng.below(8) as u8];

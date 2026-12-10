@@ -9,6 +9,7 @@ pub mod commands;
 pub mod config;
 pub mod detect;
 pub mod error;
+pub mod mask;
 pub mod server;
 pub mod session;
 pub mod upstream;

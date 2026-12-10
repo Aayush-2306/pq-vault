@@ -4,5 +4,6 @@
 //! the proxy in-process. `main.rs` is only a thin wrapper around it.
 
 pub mod auth;
+pub mod codec;
 pub mod config;
 pub mod error;

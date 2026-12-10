@@ -77,29 +77,36 @@ pub enum ReplyError {
 
 impl ReplyError {
     /// Build an "unsupported command" error from a client-supplied name.
-    ///
-    /// The name is echoed back to the client, so it is sanitised first: a raw `\r\n`
-    /// in a RESP error line would let a client inject extra protocol frames. Only
-    /// printable ASCII is kept, and the name is truncated.
     pub fn unsupported(name: &str) -> Self {
-        const MAX: usize = 64;
-        let clean: String = name
-            .chars()
-            .take(MAX)
-            .map(|c| {
-                if c.is_ascii_graphic() || c == ' ' {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .collect();
-        ReplyError::UnsupportedCommand(clean)
+        ReplyError::UnsupportedCommand(sanitise(name, 64))
+    }
+
+    /// Build a protocol error from a decoder message, which may quote client input.
+    pub fn protocol(detail: &str) -> Self {
+        ReplyError::Protocol(sanitise(detail, 128))
     }
 
     pub fn to_frame(&self) -> redis_protocol::resp2::types::BytesFrame {
         redis_protocol::resp2::types::BytesFrame::Error(self.to_string().into())
     }
+}
+
+/// Make text safe to put in a RESP error line.
+///
+/// Error text that quotes client input is echoed back to the client. A raw `\r\n` in a
+/// RESP error line would let a client inject extra protocol frames, so only printable
+/// ASCII is kept and the text is truncated.
+fn sanitise(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// A failure talking to the upstream store (blobasaur).

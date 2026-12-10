@@ -13,9 +13,11 @@
 mod hashes;
 mod strings;
 
+use std::time::Instant;
+
 use bytes::Bytes;
 use redis_protocol::resp2::types::BytesFrame;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::{AuthedUser, Authenticator};
 use crate::error::ReplyError;
@@ -180,12 +182,23 @@ fn client(cmd: &Command) -> Result<BytesFrame, ReplyError> {
 
 /// Send a validated command upstream and return its reply unchanged, including
 /// upstream error replies. Only transport failures become `upstream unavailable`.
+///
+/// Logs carry the command name (always an allowlisted one here), latency and error
+/// kind only: never arguments, keys or values.
 pub(crate) async fn forward(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
-    upstream.request(cmd.to_frame()).await.map_err(|e| {
-        // Command name and error kind only: never arguments, keys or values.
-        warn!(command = %cmd.name, error = %e, "upstream request failed");
-        ReplyError::UpstreamUnavailable
-    })
+    let started = Instant::now();
+    match upstream.request(cmd.to_frame()).await {
+        Ok(reply) => {
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            debug!(command = %cmd.name, micros, "forwarded");
+            Ok(reply)
+        }
+        Err(e) => {
+            // A timed-out write may still have been applied upstream (see threat model).
+            warn!(command = %cmd.name, error = %e, "upstream request failed");
+            Err(ReplyError::UpstreamUnavailable)
+        }
+    }
 }
 
 /// Parse a RESP integer argument.
@@ -199,7 +212,7 @@ pub(crate) fn parse_int(arg: &[u8]) -> Result<i64, ReplyError> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::config::{Config, UpstreamConfig};
+    use crate::config::Config;
 
     pub fn cmd(parts: &[&str]) -> Command {
         Command {
@@ -211,9 +224,8 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Shared state whose upstream is never contacted by these tests (validation fails
-    /// first, or the command is handled locally).
-    pub fn shared() -> Shared {
+    /// A config with synthetic passwords whose upstream (127.0.0.1:9) has nothing listening.
+    pub fn config() -> Config {
         let toml = r#"
             listen = "127.0.0.1:6390"
             default_user = "analyst"
@@ -228,16 +240,21 @@ pub(crate) mod test_support {
             role = "analyst"
             password_env = "B"
         "#;
-        let cfg = Config::from_toml_str(toml, |k| match k {
+        Config::from_toml_str(toml, |k| match k {
             "A" => Some("synthetic-admin".into()),
             "B" => Some("synthetic-analyst".into()),
             _ => None,
         })
-        .unwrap();
-        let upstream: &UpstreamConfig = &cfg.upstream;
+        .unwrap()
+    }
+
+    /// Shared state whose upstream is never reached by these tests (validation fails
+    /// first, or the command is handled locally).
+    pub fn shared() -> Shared {
+        let cfg = config();
         Shared {
             auth: Authenticator::new(&cfg),
-            upstream: Upstream::new(upstream),
+            upstream: Upstream::new(&cfg.upstream),
         }
     }
 

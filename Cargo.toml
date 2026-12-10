@@ -2,5 +2,26 @@
 name = "pq-vault"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Post-quantum privacy gateway for Redis-protocol data stores"
+publish = false
 
 [dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+dotenvy = "0.15.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes", "codec"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+redis = { version = "1.8.4", features = ["tokio-comp"] }

@@ -261,7 +261,7 @@ async fn redis_crate_client_connects_and_runs_commands() {
             .query_async(&mut con)
             .await
             .unwrap();
-        assert_eq!(got, "k"); // the fake echoes the key
+        assert_eq!(got, "value-1");
     }
     // CLIENT SETINFO was answered by the proxy, not forwarded.
     assert!(fake.received().iter().all(|c| c[0] != "CLIENT"));

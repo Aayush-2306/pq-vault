@@ -5,6 +5,7 @@
 // Each test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -87,32 +88,37 @@ pub async fn closed_port() -> SocketAddr {
         .unwrap()
 }
 
-/// A tiny RESP server standing in for blobasaur. It records every command it
-/// receives, replies `GET key` with the key itself (so tests can check ordering)
-/// and replies `+OK` to everything else.
+/// A tiny RESP server standing in for blobasaur. It records every command it receives
+/// and keeps an in-memory store:
+/// - `SET key value ...` stores the value; `GET key` returns it, or the key itself if
+///   nothing was stored (so tests can check reply ordering without setting keys).
+/// - `HSET ns field value` stores the value; `HGET ns field` returns it, or a null reply.
+/// - Anything else gets `+OK`.
 pub struct FakeUpstream {
     pub addr: SocketAddr,
-    received: Arc<Mutex<Vec<Vec<String>>>>,
+    received: Arc<Mutex<Vec<Vec<Bytes>>>>,
 }
+
+/// `(key, None)` for strings, `(namespace, Some(field))` for hash fields.
+type Store = HashMap<(Bytes, Option<Bytes>), Bytes>;
 
 impl FakeUpstream {
     pub async fn start() -> FakeUpstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let received = Arc::new(Mutex::new(Vec::new()));
+        let store = Arc::new(Mutex::new(Store::new()));
         let log = received.clone();
         tokio::spawn(async move {
             loop {
                 let (sock, _) = listener.accept().await.unwrap();
                 let log = log.clone();
+                let store = store.clone();
                 tokio::spawn(async move {
                     let mut conn = Framed::new(sock, Resp2::default());
                     while let Some(Ok(frame)) = conn.next().await {
-                        let parts = to_strings(&frame);
-                        let reply = match parts.as_slice() {
-                            [get, key] if get == "GET" => bulk(key),
-                            _ => simple("OK"),
-                        };
+                        let parts = to_parts(&frame);
+                        let reply = respond(&mut store.lock().unwrap(), &parts);
                         log.lock().unwrap().push(parts);
                         if conn.send(reply).await.is_err() {
                             return;
@@ -124,22 +130,63 @@ impl FakeUpstream {
         FakeUpstream { addr, received }
     }
 
-    /// Every command received so far, as strings.
+    /// Every command received so far, as (lossy) strings.
     pub fn received(&self) -> Vec<Vec<String>> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Every command received so far, as raw bytes.
+    pub fn received_raw(&self) -> Vec<Vec<Bytes>> {
         self.received.lock().unwrap().clone()
     }
 }
 
-fn to_strings(frame: &BytesFrame) -> Vec<String> {
+fn respond(store: &mut Store, parts: &[Bytes]) -> BytesFrame {
+    let Some((name, args)) = parts.split_first() else {
+        return error("ERR empty command");
+    };
+    match (name.as_ref(), args) {
+        (b"SET", [key, value, ..]) => {
+            store.insert((key.clone(), None), value.clone());
+            simple("OK")
+        }
+        (b"GET", [key]) => {
+            let value = store.get(&(key.clone(), None)).unwrap_or(key);
+            BytesFrame::BulkString(value.clone())
+        }
+        (b"HSET", [ns, field, value]) => {
+            store.insert((ns.clone(), Some(field.clone())), value.clone());
+            BytesFrame::Integer(1)
+        }
+        (b"HGET", [ns, field]) => match store.get(&(ns.clone(), Some(field.clone()))) {
+            Some(value) => BytesFrame::BulkString(value.clone()),
+            None => BytesFrame::Null,
+        },
+        _ => simple("OK"),
+    }
+}
+
+/// A command's parts as raw bytes (the proxy only ever sends arrays of bulk strings).
+fn to_parts(frame: &BytesFrame) -> Vec<Bytes> {
     match frame {
         BytesFrame::Array(items) => items
             .iter()
             .map(|i| match i {
-                BytesFrame::BulkString(b) => String::from_utf8_lossy(b).into_owned(),
-                other => format!("{other:?}"),
+                BytesFrame::BulkString(b) => b.clone(),
+                other => Bytes::from(format!("{other:?}")),
             })
             .collect(),
-        other => vec![format!("{other:?}")],
+        other => vec![Bytes::from(format!("{other:?}"))],
     }
 }
 
@@ -187,7 +234,12 @@ impl Client {
 
     pub async fn call(&mut self, parts: &[&str]) -> BytesFrame {
         let parts: Vec<&[u8]> = parts.iter().map(|p| p.as_bytes()).collect();
-        self.0.send(command(&parts)).await.unwrap();
+        self.call_raw(&parts).await
+    }
+
+    /// Like [`Client::call`], for arguments that may not be UTF-8.
+    pub async fn call_raw(&mut self, parts: &[&[u8]]) -> BytesFrame {
+        self.0.send(command(parts)).await.unwrap();
         self.recv().await.expect("connection closed unexpectedly")
     }
 

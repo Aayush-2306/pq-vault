@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
+use pq_vault::policy::Policy;
 use redis::aio::MultiplexedConnection;
 
 fn upstream() -> SocketAddr {
@@ -31,12 +32,25 @@ fn unique(name: &str) -> String {
 }
 
 async fn connect() -> MultiplexedConnection {
-    let proxy = start_proxy(config(upstream(), 1024 * 1024)).await;
+    connect_with(Policy::allow_all()).await
+}
+
+async fn connect_with(policy: Policy) -> MultiplexedConnection {
+    let proxy = start_proxy_with(config(upstream(), 1024 * 1024), policy).await;
     redis::Client::open(format!("redis://admin:{ADMIN_PASSWORD}@{proxy}/"))
         .unwrap()
         .get_multiplexed_async_connection()
         .await
         .expect("connect through proxy")
+}
+
+/// A connection straight to blobasaur, bypassing the proxy, to see what was stored.
+async fn connect_direct() -> MultiplexedConnection {
+    redis::Client::open(format!("redis://{}/", upstream()))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to blobasaur")
 }
 
 async fn q<T: redis::FromRedisValue>(con: &mut MultiplexedConnection, cmd: &mut redis::Cmd) -> T {
@@ -121,4 +135,41 @@ async fn unsupported_command_is_rejected_by_the_proxy() {
         err.to_string().contains("not supported by PQ-Vault"),
         "{err}"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs blobasaur: docker compose up -d"]
+async fn redacted_values_are_what_blobasaur_stores() {
+    let policy = Policy::from_toml_str(
+        r#"
+        default_action = "allow"
+        [[rules]]
+        prefix = "pqv-test:"
+        action = "redact"
+        [[rules]]
+        prefix = "pqv_test_"
+        action = "redact"
+        "#,
+    )
+    .unwrap();
+    let mut con = connect_with(policy).await;
+    let mut direct = connect_direct().await;
+    // Synthetic: a made-up number and the reserved example.com domain.
+    let value = "call 98765 43210 or mail test.user@example.com";
+    let redacted = "call <PHONE_IN> or mail <EMAIL>";
+
+    let key = unique("redact");
+    let _: () = q(&mut con, redis::cmd("SET").arg(&key).arg(value)).await;
+    let got: String = q(&mut con, redis::cmd("GET").arg(&key)).await;
+    assert_eq!(got, redacted);
+    let stored: String = q(&mut direct, redis::cmd("GET").arg(&key)).await;
+    assert_eq!(stored, redacted, "blobasaur holds only the redacted value");
+
+    let ns = unique("redact").replace([':', '-'], "_");
+    let _: i64 = q(&mut con, redis::cmd("HSET").arg(&ns).arg("note").arg(value)).await;
+    let stored: String = q(&mut direct, redis::cmd("HGET").arg(&ns).arg("note")).await;
+    assert_eq!(stored, redacted);
+
+    let _: i64 = q(&mut con, redis::cmd("DEL").arg(&key)).await;
+    let _: i64 = q(&mut con, redis::cmd("HDEL").arg(&ns).arg("note")).await;
 }

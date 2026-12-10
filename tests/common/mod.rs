@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use pq_vault::config::Config;
+use pq_vault::detect::Detector;
+use pq_vault::policy::Policy;
 use pq_vault::server;
 use redis_protocol::codec::Resp2;
 use redis_protocol::resp2::types::BytesFrame;
@@ -55,12 +57,24 @@ pub fn config(upstream: SocketAddr, max_frame_bytes: usize) -> Config {
     .expect("test config is valid")
 }
 
-/// Start the proxy on a random local port and return its address.
+/// Start the proxy on a random local port, with every key `allow`, and return its address.
 pub async fn start_proxy(config: Config) -> SocketAddr {
+    start_proxy_with(config, Policy::allow_all()).await
+}
+
+/// Start the proxy with the given policy.
+pub async fn start_proxy_with(config: Config, policy: Policy) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let detector = Detector::new().unwrap();
     // The token is never cancelled: the proxy lives until the test's runtime ends.
-    tokio::spawn(server::run(listener, config, CancellationToken::new()));
+    tokio::spawn(server::run(
+        listener,
+        config,
+        policy,
+        detector,
+        CancellationToken::new(),
+    ));
     addr
 }
 

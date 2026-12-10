@@ -1,0 +1,256 @@
+//! Make a write command's value safe before it is forwarded (SET and HSET).
+//!
+//! The policy rule for the key decides what happens to the value:
+//! - `allow`: forwarded unchanged.
+//! - `redact`: scanned for PII; each finding is replaced with its typed placeholder.
+//!   A value with no findings is forwarded as the original bytes (no copy). A value that
+//!   isn't valid UTF-8 can't be scanned as text, so it is forwarded unchanged and counted.
+//!
+//! Large values are scanned on tokio's blocking pool so they don't stall other sessions.
+//! If that task fails, the command fails and **nothing is forwarded**: the proxy never
+//! falls back to storing an unscanned value (fail closed).
+//!
+//! Logs carry the number of findings per kind only, never the matched text, the value or
+//! the key.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use tracing::{debug, error};
+
+use super::{Command, Shared};
+use crate::detect::{Detector, Finding, PiiKind};
+use crate::error::ReplyError;
+use crate::mask;
+use crate::policy::Action;
+
+/// Values larger than this are scanned with `spawn_blocking`. Smaller scans take well
+/// under a millisecond, so moving them to another thread would cost more than it saves.
+pub const BLOCKING_SCAN_BYTES: usize = 64 * 1024;
+
+/// Counters for the whole process, logged at shutdown.
+#[derive(Debug, Default)]
+pub struct Stats {
+    values_redacted: AtomicU64,
+    non_utf8_skipped: AtomicU64,
+}
+
+impl Stats {
+    /// Values that had at least one finding replaced.
+    pub fn values_redacted(&self) -> u64 {
+        self.values_redacted.load(Ordering::Relaxed)
+    }
+
+    /// Values under a `redact` rule that weren't scanned because they aren't UTF-8.
+    pub fn non_utf8_skipped(&self) -> u64 {
+        self.non_utf8_skipped.load(Ordering::Relaxed)
+    }
+}
+
+/// Return a copy of `cmd` whose argument at `value_at` is safe to forward, according to
+/// the policy rule for the key at `key_at`. Cloning a `Command` is cheap: its arguments
+/// are reference-counted `Bytes`.
+pub async fn protect(
+    cmd: &Command,
+    key_at: usize,
+    value_at: usize,
+    shared: &Shared,
+) -> Result<Command, ReplyError> {
+    let mut out = cmd.clone();
+    match shared.policy.action_for(&cmd.args[key_at]) {
+        Action::Allow => {}
+        Action::Redact => {
+            out.args[value_at] = redact_value(&cmd.name, &cmd.args[value_at], shared).await?;
+        }
+    }
+    Ok(out)
+}
+
+/// The result of scanning one value.
+#[derive(Debug, PartialEq)]
+enum Scan {
+    NotUtf8,
+    Clean,
+    Redacted {
+        text: String,
+        findings: Vec<Finding>,
+    },
+}
+
+/// Plain synchronous work: UTF-8 check, detection and redaction.
+fn scan(detector: &Detector, value: &[u8]) -> Scan {
+    let Ok(text) = std::str::from_utf8(value) else {
+        return Scan::NotUtf8;
+    };
+    let findings = detector.detect(text);
+    if findings.is_empty() {
+        Scan::Clean
+    } else {
+        let text = mask::redact(text, &findings);
+        Scan::Redacted { text, findings }
+    }
+}
+
+async fn redact_value(command: &str, value: &Bytes, shared: &Shared) -> Result<Bytes, ReplyError> {
+    let result = if value.len() > BLOCKING_SCAN_BYTES {
+        let detector = Arc::clone(&shared.detector);
+        let owned = value.clone();
+        tokio::task::spawn_blocking(move || scan(&detector, &owned))
+            .await
+            .map_err(|e| {
+                // A panic in detection, or the runtime shutting down. Fail closed.
+                error!(command, error = %e, "value scan failed; command not forwarded");
+                ReplyError::Internal
+            })?
+    } else {
+        scan(&shared.detector, value)
+    };
+
+    match result {
+        Scan::NotUtf8 => {
+            shared
+                .stats
+                .non_utf8_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(command, "value is not UTF-8; forwarded unscanned");
+            Ok(value.clone())
+        }
+        Scan::Clean => Ok(value.clone()),
+        Scan::Redacted { text, findings } => {
+            shared.stats.values_redacted.fetch_add(1, Ordering::Relaxed);
+            let count = |kind: PiiKind| findings.iter().filter(|f| f.kind == kind).count();
+            debug!(
+                command,
+                aadhaar = count(PiiKind::Aadhaar),
+                pan = count(PiiKind::Pan),
+                card = count(PiiKind::Card),
+                phone = count(PiiKind::Phone),
+                email = count(PiiKind::Email),
+                "redacted"
+            );
+            Ok(Bytes::from(text))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{cmd, shared_with_policy};
+    use super::*;
+
+    const POLICY: &str = r#"
+        default_action = "allow"
+        [[rules]]
+        prefix = "user:"
+        action = "redact"
+    "#;
+
+    // Synthetic values. The PAN fourth letter is a valid holder type; the phone starts 6-9.
+    const PII: &str = "call 98765 43210 or mail test.user@example.com, PAN ABCPE1234F";
+    const REDACTED: &str = "call <PHONE_IN> or mail <EMAIL>, PAN <IN_PAN>";
+
+    fn value_of(out: &Command, at: usize) -> &[u8] {
+        &out.args[at]
+    }
+
+    #[tokio::test]
+    async fn set_under_redact_rule_replaces_pii() {
+        let shared = shared_with_policy(POLICY);
+        let out = protect(&cmd(&["SET", "user:42:note", PII]), 0, 1, &shared)
+            .await
+            .unwrap();
+        assert_eq!(value_of(&out, 1), REDACTED.as_bytes());
+        assert_eq!(out.args[0], "user:42:note", "the key is not changed");
+        assert_eq!(shared.stats.values_redacted(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_options_are_kept() {
+        let shared = shared_with_policy(POLICY);
+        let original = cmd(&["SET", "user:1", PII, "EX", "60"]);
+        let out = protect(&original, 0, 1, &shared).await.unwrap();
+        assert_eq!(out.name, "SET");
+        assert_eq!(&out.args[2..], &original.args[2..]);
+    }
+
+    #[tokio::test]
+    async fn allow_rule_leaves_value_unchanged() {
+        let shared = shared_with_policy(POLICY);
+        let original = cmd(&["SET", "session:9", PII]);
+        let out = protect(&original, 0, 1, &shared).await.unwrap();
+        assert_eq!(out, original);
+        assert_eq!(shared.stats.values_redacted(), 0);
+    }
+
+    #[tokio::test]
+    async fn hset_matches_the_namespace_and_scans_only_the_value() {
+        let shared = shared_with_policy(POLICY);
+        // The field name holds a phone number: fields aren't scanned (see threat model).
+        let out = protect(&cmd(&["HSET", "user:7", "9876543210", PII]), 0, 2, &shared)
+            .await
+            .unwrap();
+        assert_eq!(out.args[1], "9876543210");
+        assert_eq!(value_of(&out, 2), REDACTED.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn hset_rule_is_not_matched_against_the_field() {
+        let shared = shared_with_policy(POLICY);
+        let original = cmd(&["HSET", "notes", "user:7", PII]);
+        let out = protect(&original, 0, 2, &shared).await.unwrap();
+        assert_eq!(out, original);
+    }
+
+    #[tokio::test]
+    async fn clean_value_is_forwarded_without_a_copy() {
+        let shared = shared_with_policy(POLICY);
+        let original = cmd(&["SET", "user:1", "no personal data here"]);
+        let out = protect(&original, 0, 1, &shared).await.unwrap();
+        assert_eq!(out.args[1].as_ptr(), original.args[1].as_ptr());
+        assert_eq!(shared.stats.values_redacted(), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_value_is_unchanged() {
+        let shared = shared_with_policy(POLICY);
+        let original = cmd(&["SET", "user:1", ""]);
+        assert_eq!(protect(&original, 0, 1, &shared).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_value_passes_through_and_is_counted() {
+        let shared = shared_with_policy(POLICY);
+        let mut original = cmd(&["SET", "user:1", ""]);
+        // Invalid UTF-8 (0xff) around digits that would otherwise be a phone number.
+        original.args[1] = Bytes::from_static(b"\xff 9876543210 \xfe");
+        let out = protect(&original, 0, 1, &shared).await.unwrap();
+        assert_eq!(out, original);
+        assert_eq!(shared.stats.non_utf8_skipped(), 1);
+        assert_eq!(shared.stats.values_redacted(), 0);
+    }
+
+    #[tokio::test]
+    async fn large_value_is_scanned_on_the_blocking_pool() {
+        let shared = shared_with_policy(POLICY);
+        let filler = "x ".repeat(BLOCKING_SCAN_BYTES);
+        let value = format!("{filler}{PII}");
+        assert!(value.len() > BLOCKING_SCAN_BYTES);
+        let out = protect(&cmd(&["SET", "user:1", &value]), 0, 1, &shared)
+            .await
+            .unwrap();
+        assert_eq!(value_of(&out, 1), format!("{filler}{REDACTED}").as_bytes());
+    }
+
+    #[test]
+    fn scan_reports_each_outcome() {
+        let detector = Detector::new().unwrap();
+        assert_eq!(scan(&detector, b"\xff"), Scan::NotUtf8);
+        assert_eq!(scan(&detector, b"plain text"), Scan::Clean);
+        let Scan::Redacted { text, findings } = scan(&detector, b"call 9876543210") else {
+            panic!("expected a redaction");
+        };
+        assert_eq!(text, "call <PHONE_IN>");
+        assert_eq!(findings.len(), 1);
+    }
+}

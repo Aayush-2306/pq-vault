@@ -73,6 +73,10 @@ pub enum ReplyError {
 
     #[error("ERR upstream unavailable")]
     UpstreamUnavailable,
+
+    /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
+    #[error("ERR internal error")]
+    Internal,
 }
 
 impl ReplyError {

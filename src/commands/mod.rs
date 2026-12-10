@@ -8,11 +8,15 @@
 //! 2. **Allowed?** One `match` on the command name is the whole allowlist. Anything not
 //!    listed is rejected here and **never forwarded** to the upstream store.
 //! 3. **Arguments valid?** Checked by the handler before forwarding, so the proxy knows
-//!    exactly what it is passing on. Later phases add detection and encryption here.
+//!    exactly what it is passing on.
+//! 4. **Value safe?** For SET and HSET, the policy rule for the key decides whether the
+//!    value is forwarded as is or redacted first ([`scan`]).
 
 mod hashes;
+pub mod scan;
 mod strings;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -20,13 +24,19 @@ use redis_protocol::resp2::types::BytesFrame;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthedUser, Authenticator};
+use crate::detect::Detector;
 use crate::error::ReplyError;
+use crate::policy::Policy;
 use crate::upstream::Upstream;
 
 /// Everything shared by all sessions.
 pub struct Shared {
     pub auth: Authenticator,
     pub upstream: Upstream,
+    pub policy: Policy,
+    /// In an `Arc` so a large value can be scanned on the blocking pool.
+    pub detector: Arc<Detector>,
+    pub stats: scan::Stats,
 }
 
 /// Per-connection state.
@@ -118,9 +128,9 @@ async fn handle(
 
         // Validated, then forwarded to the upstream store.
         "SET" | "GET" | "DEL" | "EXISTS" | "TTL" | "EXPIRE" => {
-            strings::handle(&cmd, &shared.upstream).await?
+            strings::handle(&cmd, shared).await?
         }
-        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, &shared.upstream).await?,
+        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, shared).await?,
 
         _ => return Err(ReplyError::unsupported(&cmd.name)),
     };
@@ -250,12 +260,24 @@ pub(crate) mod test_support {
     }
 
     /// Shared state whose upstream is never reached by these tests (validation fails
-    /// first, or the command is handled locally).
+    /// first, or the command is handled locally). Every key is `allow`.
     pub fn shared() -> Shared {
+        shared_with(Policy::allow_all())
+    }
+
+    /// Like [`shared`], with a policy parsed from `toml`.
+    pub fn shared_with_policy(toml: &str) -> Shared {
+        shared_with(Policy::from_toml_str(toml).unwrap())
+    }
+
+    fn shared_with(policy: Policy) -> Shared {
         let cfg = config();
         Shared {
             auth: Authenticator::new(&cfg),
             upstream: Upstream::new(&cfg.upstream),
+            policy,
+            detector: Arc::new(Detector::new().unwrap()),
+            stats: scan::Stats::default(),
         }
     }
 

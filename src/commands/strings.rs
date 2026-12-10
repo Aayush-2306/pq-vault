@@ -1,17 +1,21 @@
 //! String commands: SET GET DEL EXISTS TTL EXPIRE.
 //!
-//! Phase 1 validates and forwards. Phase 2/3 add PII detection and encryption to SET,
-//! and role-based decryption to GET, in this same handler.
+//! Every command is validated, then forwarded. SET's value first goes through
+//! [`scan::protect`](super::scan::protect) (key = `args[0]`, value = `args[1]`).
+//! Phase 3 adds encryption there and role-based decryption to GET.
 
 use redis_protocol::resp2::types::BytesFrame;
 
-use super::{Command, forward, parse_int};
+use super::{Command, Shared, forward, parse_int, scan};
 use crate::error::ReplyError;
-use crate::upstream::Upstream;
 
-pub async fn handle(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
+pub async fn handle(cmd: &Command, shared: &Shared) -> Result<BytesFrame, ReplyError> {
     validate(cmd)?;
-    forward(cmd, upstream).await
+    if cmd.name == "SET" {
+        let protected = scan::protect(cmd, 0, 1, shared).await?;
+        return forward(&protected, &shared.upstream).await;
+    }
+    forward(cmd, &shared.upstream).await
 }
 
 fn validate(cmd: &Command) -> Result<(), ReplyError> {

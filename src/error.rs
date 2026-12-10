@@ -7,7 +7,10 @@
 //! - [`UpstreamError`] describes what went wrong talking to blobasaur. It is logged in
 //!   detail but the client only ever sees [`ReplyError::UpstreamUnavailable`].
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+
+use redis_protocol::error::RedisProtocolError;
 
 /// A problem with `pqv.toml` or the environment it refers to.
 #[derive(Debug, thiserror::Error)]
@@ -32,4 +35,26 @@ pub enum ConfigError {
 
     #[error("invalid config: {0}")]
     Invalid(String),
+}
+
+/// A failure talking to the upstream store (blobasaur).
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamError {
+    #[error("connect to {addr} failed: {source}")]
+    Connect {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
+
+    #[error("connect to {0} timed out")]
+    ConnectTimeout(SocketAddr),
+
+    #[error("request timed out")]
+    Timeout,
+
+    #[error("protocol or I/O error: {0}")]
+    Protocol(#[from] RedisProtocolError),
+
+    #[error("upstream closed the connection")]
+    Closed,
 }

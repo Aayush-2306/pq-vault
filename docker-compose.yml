@@ -1,6 +1,7 @@
 services:
   blobasaur:
-    image: ghcr.io/iamd3vil/blobasaur:latest
+    # Pinned by tag and digest so local runs and CI test against the same build.
+    image: ghcr.io/iamd3vil/blobasaur:0.10.1@sha256:056a7c84160002fb24f3938ab477e1a2ae7aa7cc30957a59ea4332139dd03f82
     ports: ["6379:6379"]
     volumes:
       - ./config/blobasaur.toml:/app/config.toml:ro

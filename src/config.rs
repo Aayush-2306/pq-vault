@@ -1,0 +1,308 @@
+//! Loading `pqv.toml`.
+//!
+//! Loading happens in two steps so it is easy to test:
+//! 1. [`FileConfig`] is deserialized straight from TOML. Unknown fields are errors, so a
+//!    typo cannot silently fall back to a default.
+//! 2. [`Config::resolve`] validates it and turns each user's `password_env` into a password
+//!    digest, using a lookup function. `main` passes a real env-var lookup; tests pass a
+//!    closure over a map, so they never touch the process environment.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use crate::auth::PasswordDigest;
+use crate::error::ConfigError;
+
+/// A user's role decides what they may see. Phase 1 stores it; Phase 3 uses it for reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Analyst,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Analyst => "analyst",
+        }
+    }
+}
+
+/// `pqv.toml` exactly as written on disk.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub listen: SocketAddr,
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+    pub default_user: String,
+    pub upstream: UpstreamConfig,
+    pub users: Vec<FileUser>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUser {
+    pub name: String,
+    pub role: Role,
+    /// Name of the environment variable that holds this user's password.
+    pub password_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub addr: SocketAddr,
+    #[serde(default = "default_pool_size")]
+    pub pool_size: usize,
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+fn default_max_frame_bytes() -> usize {
+    1024 * 1024
+}
+fn default_pool_size() -> usize {
+    // Above redis-benchmark's default of 50 clients, so the pool is not the bottleneck.
+    64
+}
+fn default_connect_timeout_ms() -> u64 {
+    1000
+}
+fn default_request_timeout_ms() -> u64 {
+    2000
+}
+
+/// A configured user, with the password already reduced to a digest.
+#[derive(Debug, Clone)]
+pub struct User {
+    pub name: String,
+    pub role: Role,
+    pub password: PasswordDigest,
+}
+
+/// Validated configuration, ready to run the proxy with.
+/// `Debug` is safe to log: passwords only exist as redacted digests.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub max_frame_bytes: usize,
+    pub default_user: String,
+    pub upstream: UpstreamConfig,
+    pub users: Vec<User>,
+}
+
+impl Config {
+    /// Read `path`, resolving passwords from the process environment.
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Config::from_toml_str(&text, |var| std::env::var(var).ok())
+    }
+
+    pub fn from_toml_str(
+        text: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config, ConfigError> {
+        let file: FileConfig = toml::from_str(text)?;
+        Config::resolve(file, lookup)
+    }
+
+    pub fn resolve(
+        file: FileConfig,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config, ConfigError> {
+        if file.max_frame_bytes == 0 {
+            return Err(ConfigError::Invalid("max_frame_bytes must be > 0".into()));
+        }
+        let up = &file.upstream;
+        if up.pool_size == 0 {
+            return Err(ConfigError::Invalid(
+                "upstream.pool_size must be > 0".into(),
+            ));
+        }
+        if up.connect_timeout_ms == 0 || up.request_timeout_ms == 0 {
+            return Err(ConfigError::Invalid("upstream timeouts must be > 0".into()));
+        }
+        if file.users.is_empty() {
+            return Err(ConfigError::Invalid(
+                "at least one [[users]] entry is required".into(),
+            ));
+        }
+
+        let mut users: Vec<User> = Vec::with_capacity(file.users.len());
+        for u in file.users {
+            if u.name.is_empty() {
+                return Err(ConfigError::Invalid("user name must not be empty".into()));
+            }
+            if users.iter().any(|existing| existing.name == u.name) {
+                return Err(ConfigError::DuplicateUser(u.name));
+            }
+            // The plaintext lives only inside this Zeroizing wrapper and is wiped when it
+            // goes out of scope at the end of this iteration.
+            let password = Zeroizing::new(lookup(&u.password_env).unwrap_or_default());
+            if password.is_empty() {
+                return Err(ConfigError::MissingEnv {
+                    var: u.password_env,
+                    user: u.name,
+                });
+            }
+            users.push(User {
+                password: PasswordDigest::of(password.as_bytes()),
+                name: u.name,
+                role: u.role,
+            });
+        }
+
+        if !users.iter().any(|u| u.name == file.default_user) {
+            return Err(ConfigError::UnknownDefaultUser(file.default_user));
+        }
+
+        Ok(Config {
+            listen: file.listen,
+            max_frame_bytes: file.max_frame_bytes,
+            default_user: file.default_user,
+            upstream: file.upstream,
+            users,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const VALID: &str = r#"
+        listen = "127.0.0.1:6390"
+        default_user = "analyst"
+
+        [upstream]
+        addr = "127.0.0.1:6379"
+
+        [[users]]
+        name = "admin"
+        role = "admin"
+        password_env = "TEST_ADMIN_PW"
+
+        [[users]]
+        name = "analyst"
+        role = "analyst"
+        password_env = "TEST_ANALYST_PW"
+    "#;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    fn both_passwords() -> impl Fn(&str) -> Option<String> {
+        env(&[
+            ("TEST_ADMIN_PW", "synthetic-admin"),
+            ("TEST_ANALYST_PW", "synthetic-analyst"),
+        ])
+    }
+
+    #[test]
+    fn valid_config_resolves_with_defaults() {
+        let cfg = Config::from_toml_str(VALID, both_passwords()).unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:6390".parse().unwrap());
+        assert_eq!(cfg.max_frame_bytes, 1024 * 1024);
+        assert_eq!(cfg.upstream.pool_size, 64);
+        assert_eq!(cfg.upstream.connect_timeout_ms, 1000);
+        assert_eq!(cfg.upstream.request_timeout_ms, 2000);
+        assert_eq!(cfg.users.len(), 2);
+        assert_eq!(cfg.users[0].role, Role::Admin);
+        assert_eq!(cfg.users[1].role, Role::Analyst);
+        assert!(
+            cfg.users[0]
+                .password
+                .matches(&PasswordDigest::of(b"synthetic-admin"))
+        );
+    }
+
+    #[test]
+    fn shipped_pqv_toml_parses() {
+        let text = include_str!("../config/pqv.toml");
+        let lookup = env(&[("PQV_ADMIN_PASSWORD", "a"), ("PQV_ANALYST_PASSWORD", "b")]);
+        let cfg = Config::from_toml_str(text, lookup).unwrap();
+        assert_eq!(cfg.default_user, "analyst");
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let text = VALID.replace("default_user", "listen_port = 1\ndefault_user");
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err}");
+    }
+
+    #[test]
+    fn unknown_role_is_rejected() {
+        let text = VALID.replace(r#"role = "analyst""#, r#"role = "superuser""#);
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err}");
+    }
+
+    #[test]
+    fn duplicate_user_is_rejected() {
+        let text = VALID.replace(r#"name = "analyst""#, r#"name = "admin""#);
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::DuplicateUser(ref n) if n == "admin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unknown_default_user_is_rejected() {
+        let text = VALID.replace(r#"default_user = "analyst""#, r#"default_user = "nobody""#);
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::UnknownDefaultUser(_)), "{err}");
+    }
+
+    #[test]
+    fn missing_env_var_names_the_variable() {
+        let err = Config::from_toml_str(VALID, env(&[("TEST_ADMIN_PW", "x")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"env var TEST_ANALYST_PW (user "analyst") is missing or empty"#
+        );
+    }
+
+    #[test]
+    fn empty_env_var_is_rejected() {
+        let lookup = env(&[("TEST_ADMIN_PW", ""), ("TEST_ANALYST_PW", "x")]);
+        let err = Config::from_toml_str(VALID, lookup).unwrap_err();
+        assert!(matches!(err, ConfigError::MissingEnv { ref var, .. } if var == "TEST_ADMIN_PW"));
+    }
+
+    #[test]
+    fn zero_pool_size_is_rejected() {
+        let text = VALID.replace(
+            r#"addr = "127.0.0.1:6379""#,
+            "addr = \"127.0.0.1:6379\"\npool_size = 0",
+        );
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn debug_output_contains_no_password() {
+        let cfg = Config::from_toml_str(VALID, both_passwords()).unwrap();
+        let printed = format!("{cfg:?}");
+        assert!(!printed.contains("synthetic-admin"));
+        assert!(!printed.contains("synthetic-analyst"));
+    }
+}

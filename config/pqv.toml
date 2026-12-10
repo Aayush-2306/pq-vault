@@ -1,0 +1,23 @@
+# PQ-Vault proxy configuration.
+# Passwords are never stored here: each user names the env var that holds the password.
+# Put them in a git-ignored .env file (see .env.example) or set them in the shell.
+
+listen = "127.0.0.1:6390"
+max_frame_bytes = 1048576          # 1 MiB per request; a bigger one gets an error and the connection closes
+default_user = "analyst"           # checked by single-argument AUTH <password> (redis-cli -a, redis-benchmark -a)
+
+[upstream]
+addr = "127.0.0.1:6379"            # blobasaur; 127.0.0.1 not "localhost" (Windows may try ::1 first)
+pool_size = 64                     # max connections to blobasaur; above redis-benchmark's 50 clients
+connect_timeout_ms = 1000
+request_timeout_ms = 2000
+
+[[users]]
+name = "admin"
+role = "admin"
+password_env = "PQV_ADMIN_PASSWORD"
+
+[[users]]
+name = "analyst"
+role = "analyst"
+password_env = "PQV_ANALYST_PASSWORD"

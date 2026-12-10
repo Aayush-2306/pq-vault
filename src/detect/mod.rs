@@ -27,7 +27,9 @@
 
 mod aadhaar;
 mod card;
+mod email;
 mod pan;
+mod phone;
 
 #[cfg(any(test, feature = "synthetic"))]
 pub mod synthetic;
@@ -211,7 +213,13 @@ pub struct Detector {
 impl Detector {
     pub fn new() -> Result<Detector, regex::Error> {
         Ok(Detector {
-            patterns: vec![aadhaar::pattern()?, card::pattern()?, pan::pattern()?],
+            patterns: vec![
+                aadhaar::pattern()?,
+                card::pattern()?,
+                pan::pattern()?,
+                phone::pattern()?,
+                email::pattern()?,
+            ],
         })
     }
 
@@ -362,7 +370,45 @@ mod tests {
     #[test]
     fn detector_compiles_all_patterns() {
         let d = Detector::new().unwrap();
-        assert_eq!(format!("{d:?}"), "Detector(3 patterns)");
+        assert_eq!(format!("{d:?}"), "Detector(5 patterns)");
+    }
+
+    #[test]
+    fn mixed_text_finds_every_kind_in_order() {
+        // An Aadhaar-shaped number with a deliberately wrong check digit, then a valid one.
+        let payload = [2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2];
+        let good = aadhaar::verhoeff_check_digit(&payload);
+        let bad = format!("2345 6789 012{}", (good + 1) % 10);
+        let valid = format!("2345 6789 012{good}");
+        let text = format!(
+            "Aadhaar {bad}? or {valid}; card 4111-1111-1111-1111, PAN ABCPE1234F, \
+             call +91 98765-43210 or mail test.user@example.com"
+        );
+        let d = Detector::new().unwrap();
+        let found: Vec<(PiiKind, &str)> = d
+            .detect(&text)
+            .iter()
+            .map(|f| (f.kind, &text[f.start..f.end]))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (PiiKind::Aadhaar, valid.as_str()),
+                (PiiKind::Card, "4111-1111-1111-1111"),
+                (PiiKind::Pan, "ABCPE1234F"),
+                (PiiKind::Phone, "+91 98765-43210"),
+                (PiiKind::Email, "test.user@example.com"),
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_text_has_findings_of_every_kind() {
+        let text = synthetic::text(20_000, 9);
+        let found = Detector::new().unwrap().detect(&text);
+        for kind in PiiKind::ALL {
+            assert!(found.iter().any(|f| f.kind == kind), "no {kind:?} found");
+        }
     }
 
     #[test]

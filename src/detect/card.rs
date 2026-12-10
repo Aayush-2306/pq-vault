@@ -9,8 +9,10 @@ use super::{Pattern, PiiKind};
 
 const CORE: &str = "[2-68](?:[ -]?[0-9]){12,18}";
 
+/// Anchored: `{12,18}` is slow to search unanchored on digit-dense text (see
+/// [`Pattern::anchored`]).
 pub(super) fn pattern() -> Result<Pattern, regex::Error> {
-    Pattern::new(PiiKind::Card, CORE, check)
+    Pattern::anchored(PiiKind::Card, "[2-68]", CORE, check)
 }
 
 /// Accept the longest Luhn-valid prefix that ends at the candidate's end or just before a

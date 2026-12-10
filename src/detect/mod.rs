@@ -12,8 +12,10 @@
 //! `acct_9876543210` and `मोबाइल9876543210` are still caught. The regex crate has no
 //! lookaround, so:
 //! - the **leading** side is checked in code. If the byte before a candidate is ASCII
-//!   alphanumeric (or the check fails), the search resumes at `start + 1`, not at the end of
-//!   the rejected candidate, so a valid match overlapping it is not skipped;
+//!   alphanumeric (or the check fails), the search resumes inside the rejected candidate,
+//!   not at its end, so a valid match overlapping it is not skipped. It resumes at the
+//!   first position that can pass the leading check (see [`next_viable_start`]), which
+//!   finds the same matches as resuming at `start + 1`;
 //! - the **trailing** side is part of each regex: every pattern ends with
 //!   `(?:[^0-9A-Za-z]|\z)`, which consumes one following character (or the end of the text).
 //!   Inside the regex, the engine picks the longest match that ends at a boundary; checked
@@ -118,9 +120,17 @@ fn accept_all(candidate: &str) -> Option<usize> {
 /// One kind of PII: a candidate regex plus a check.
 struct Pattern {
     kind: PiiKind,
+    /// Unanchored search for the next candidate: the full pattern, or for an
+    /// [anchored](Pattern::anchored) pattern only its first character.
     regex: Regex,
+    /// For an anchored pattern: the full pattern, matched only at the candidate's start.
+    anchored: Option<Regex>,
     check: Check,
 }
+
+/// Appended to every pattern: one character that is not an ASCII letter or digit, or the
+/// end of the text.
+const TRAILING_BOUNDARY: &str = "(?:[^0-9A-Za-z]|\\z)";
 
 impl Pattern {
     /// `core` must start and end with an ASCII character, and end with an alphanumeric one.
@@ -128,7 +138,31 @@ impl Pattern {
     fn new(kind: PiiKind, core: &str, check: Check) -> Result<Pattern, regex::Error> {
         Ok(Pattern {
             kind,
-            regex: Regex::new(&format!("(?:{core})(?:[^0-9A-Za-z]|\\z)"))?,
+            regex: Regex::new(&format!("(?:{core}){TRAILING_BOUNDARY}"))?,
+            anchored: None,
+            check,
+        })
+    }
+
+    /// Like [`Pattern::new`], but candidates are found by searching for `first` (the class
+    /// of the pattern's first character) and the full pattern is then matched anchored there.
+    ///
+    /// For patterns with a long counted repetition, such as the card's `{12,18}`. Searched
+    /// unanchored, such a pattern makes the regex engine track a match attempt from every
+    /// start in the last few dozen bytes at once. On digit-dense text that state set
+    /// explodes, the lazy DFA's cache keeps filling up, and the engine falls back to a much
+    /// slower one (about 2 µs per byte on the adversarial benchmark). Anchored, there is one
+    /// attempt at a time. The findings are the same.
+    fn anchored(
+        kind: PiiKind,
+        first: &str,
+        core: &str,
+        check: Check,
+    ) -> Result<Pattern, regex::Error> {
+        Ok(Pattern {
+            kind,
+            regex: Regex::new(first)?,
+            anchored: Some(Regex::new(&format!("^(?:{core}){TRAILING_BOUNDARY}"))?),
             check,
         })
     }
@@ -138,8 +172,10 @@ impl Pattern {
         while let Some(m) = self.regex.find_at(text, pos) {
             let start = m.start();
             let accepted = if leading_boundary_ok(text, start) {
-                let end = start + end_of_alnum(m.as_str());
-                (self.check)(&text[start..end]).filter(|&len| len > 0)
+                self.candidate(text, m).and_then(|candidate| {
+                    let end = end_of_alnum(candidate);
+                    (self.check)(&candidate[..end]).filter(|&len| len > 0)
+                })
             } else {
                 None
             };
@@ -152,14 +188,22 @@ impl Pattern {
                     });
                     pos = start + len;
                 }
-                // Every pattern starts with an ASCII character, so `start + 1` is a char
-                // boundary. Resuming here (not at the end of the candidate) means a valid
-                // match overlapping the rejected one is still found.
-                None => pos = start + 1,
+                // Resume inside the rejected candidate, not at its end, so a valid match
+                // overlapping it is still found.
+                None => pos = next_viable_start(text, start),
             }
             if pos > text.len() {
                 break;
             }
+        }
+    }
+
+    /// The full match at `m.start()`, including the consumed trailing-boundary character.
+    fn candidate<'t>(&self, text: &'t str, m: regex::Match<'t>) -> Option<&'t str> {
+        match &self.anchored {
+            None => Some(m.as_str()),
+            // `^` matches at the start of the slice, i.e. at `m.start()`.
+            Some(full) => full.find(&text[m.start()..]).map(|c| c.as_str()),
         }
     }
 }
@@ -168,6 +212,20 @@ impl Pattern {
 /// characters are all >= 0x80, so they never count.
 fn leading_boundary_ok(text: &str, start: usize) -> bool {
     start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric()
+}
+
+/// Where to resume after rejecting a candidate at `from`: just after the first character at
+/// or after `from` that is not an ASCII letter or digit (`text.len() + 1` if there is none).
+///
+/// This gives the same findings as resuming at `from + 1`, only faster. Every position in
+/// between follows an ASCII letter or digit, so a match there would fail
+/// [`leading_boundary_ok`] anyway. Without the skip, a long run of digits restarts the
+/// regex search at every digit, which made the adversarial benchmark about 2x slower.
+fn next_viable_start(text: &str, from: usize) -> usize {
+    text[from..]
+        .char_indices()
+        .find(|&(_, c)| !c.is_ascii_alphanumeric())
+        .map_or(text.len() + 1, |(i, c)| from + i + c.len_utf8())
 }
 
 /// Offset just after the last ASCII alphanumeric character in `matched`. This drops the
@@ -417,5 +475,70 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 5);
+    }
+
+    // ---- the speed-ups don't change the findings ----
+
+    /// The straightforward version of [`Pattern::find_all`]: search the full pattern
+    /// unanchored and resume at `start + 1` after every rejection.
+    fn reference_find_all(p: &Pattern, text: &str) -> Vec<Finding> {
+        let full = match &p.anchored {
+            None => p.regex.clone(),
+            Some(anchored) => Regex::new(anchored.as_str().strip_prefix('^').unwrap()).unwrap(),
+        };
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while let Some(m) = full.find_at(text, pos) {
+            let start = m.start();
+            let accepted = if leading_boundary_ok(text, start) {
+                let end = start + end_of_alnum(m.as_str());
+                (p.check)(&text[start..end]).filter(|&len| len > 0)
+            } else {
+                None
+            };
+            match accepted {
+                Some(len) => {
+                    out.push(Finding {
+                        kind: p.kind,
+                        start,
+                        end: start + len,
+                    });
+                    pos = start + len;
+                }
+                None => pos = start + 1,
+            }
+            if pos > text.len() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn find_all_matches_the_reference_on_generated_text() {
+        let detector = Detector::new().unwrap();
+        let mut inputs = Vec::new();
+        for seed in 1..=4 {
+            inputs.push(synthetic::text(16 * 1024, seed));
+            inputs.push(synthetic::adversarial(16 * 1024, seed));
+            // Non-ASCII text glued to numbers and words.
+            inputs.push(synthetic::text(4 * 1024, seed).replace(' ', "मो"));
+            inputs.push(synthetic::adversarial(4 * 1024, seed).replace(' ', "-"));
+        }
+        for text in &inputs {
+            for p in &detector.patterns {
+                let mut fast = Vec::new();
+                p.find_all(text, &mut fast);
+                assert_eq!(fast, reference_find_all(p, text), "{:?}", p.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn next_viable_start_skips_to_after_a_non_alphanumeric_character() {
+        assert_eq!(next_viable_start("123 456", 0), 4);
+        assert_eq!(next_viable_start("ab+91", 2), 3);
+        assert_eq!(next_viable_start("12मो34", 0), 2 + 'म'.len_utf8());
+        assert_eq!(next_viable_start("1234", 1), 5, "none left: past the end");
     }
 }

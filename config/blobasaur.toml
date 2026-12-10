@@ -1,0 +1,3 @@
+data_dir = "/app/data"
+num_shards = 4
+addr = "0.0.0.0:6379"

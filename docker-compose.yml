@@ -1,0 +1,9 @@
+services:
+  blobasaur:
+    image: ghcr.io/iamd3vil/blobasaur:latest
+    ports: ["6379:6379"]
+    volumes:
+      - ./config/blobasaur.toml:/app/config.toml:ro
+      - blobasaur-data:/app/data
+volumes:
+  blobasaur-data:

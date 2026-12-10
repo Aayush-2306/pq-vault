@@ -43,9 +43,12 @@ pq-vault/
 │   ├── pqv.toml              # listen/upstream address, users + roles, TLS + keystore paths
 │   ├── policy.toml           # key prefix → allow | redact | encrypt
 │   └── blobasaur.toml        # mounted into the blobasaur container
+├── .env.example              # placeholder passwords; copy to .env (git-ignored)
 ├── src/
-│   ├── main.rs               # load config, start server, ctrl_c shutdown
+│   ├── main.rs               # load .env + config, start server, ctrl_c shutdown
+│   ├── lib.rs                # module tree; lets tests/ start the proxy in-process
 │   ├── config.rs  error.rs
+│   ├── codec.rs              # RESP2 codec with a per-frame size limit
 │   ├── server.rs             # accept loop, one tokio task per client
 │   ├── session.rs            # per-connection state (role); read frame → handle → reply
 │   ├── upstream.rs           # connection pool to blobasaur
@@ -90,10 +93,24 @@ Single crate. Create modules only when the phase that needs them starts.
 - **Crypto-shredding:** `PQV.FORGET <id>` deletes the subject's DEK from the keystore. The keystore
   is separate from blobasaur so a deleted key does not linger in blobasaur's SQLite pages.
 - If a value has no detected PII, it is stored as is, even under an `encrypt` rule.
+- **Proxy passwords** come from environment variables, never from pqv.toml. Each `[[users]]`
+  entry has `name`, `role` and `password_env` (the env var's name). A git-ignored `.env` is
+  loaded at startup with dotenvy (`.env.example` holds placeholders only); startup fails with a
+  clear error if a referenced variable is missing or empty. `AUTH <user> <password>` checks the
+  named user; `AUTH <password>` (redis-cli/redis-benchmark `-a`) checks `default_user`.
+  Passwords are compared as SHA-256 digests in constant time with `subtle`, so timing leaks
+  neither the password nor its length. Every failure returns Redis's
+  `WRONGPASS invalid username-password pair or user is disabled.`, so a wrong username and a
+  wrong password look the same. Passwords are held in `Zeroizing<String>` and never logged.
+  Tests build the config in code (lookup closure), not from real env vars.
+- **Auth gate:** before AUTH, every command gets `NOAUTH Authentication required.`, including
+  unknown ones, so nothing about the allowlist is revealed. Exceptions: `AUTH`, `QUIT`, and
+  `HELLO`, which always gets `NOPROTO unsupported protocol version` so RESP3 clients fall back
+  to RESP2.
 
 ## Phases
 
-- [ ] **Phase 1, proxy foundation.** RESP2 TCP proxy. Pass through SET (with EX), GET, DEL, EXISTS,
+- [x] **Phase 1, proxy foundation.** RESP2 TCP proxy. Pass through SET (with EX), GET, DEL, EXISTS,
       TTL, EXPIRE, HSET, HGET, HDEL. AUTH with roles from config. Unsupported commands get a clear
       error. Baseline benchmark with redis-benchmark (direct vs proxied).
 - [ ] **Phase 2, detection and policy.** Detectors for Aadhaar, PAN, email, Indian mobile, card

@@ -1,0 +1,64 @@
+//! Hash commands: HSET HGET HDEL.
+//!
+//! blobasaur treats the hash key as a namespace and takes one field per call, so
+//! `HSET key field value` has exactly three arguments.
+
+use redis_protocol::resp2::types::BytesFrame;
+
+use super::{Command, forward};
+use crate::error::ReplyError;
+use crate::upstream::Upstream;
+
+pub async fn handle(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
+    validate(cmd)?;
+    forward(cmd, upstream).await
+}
+
+fn validate(cmd: &Command) -> Result<(), ReplyError> {
+    match cmd.name.as_str() {
+        "HSET" => cmd.expect_args(3, "hset"),
+        "HGET" => cmd.expect_args(2, "hget"),
+        "HDEL" => cmd.expect_args(2, "hdel"),
+        _ => Err(ReplyError::unsupported(&cmd.name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::cmd;
+    use super::*;
+
+    #[test]
+    fn valid_hash_commands() {
+        assert_eq!(
+            validate(&cmd(&["HSET", "user:1", "email", "value-1"])),
+            Ok(())
+        );
+        assert_eq!(validate(&cmd(&["HGET", "user:1", "email"])), Ok(()));
+        assert_eq!(validate(&cmd(&["HDEL", "user:1", "email"])), Ok(()));
+    }
+
+    #[test]
+    fn hset_takes_exactly_one_field() {
+        assert_eq!(
+            validate(&cmd(&["HSET", "h", "f1", "v1", "f2", "v2"])),
+            Err(ReplyError::WrongArity("hset"))
+        );
+        assert_eq!(
+            validate(&cmd(&["HSET", "h", "f"])),
+            Err(ReplyError::WrongArity("hset"))
+        );
+    }
+
+    #[test]
+    fn hget_and_hdel_arity() {
+        assert_eq!(
+            validate(&cmd(&["HGET", "h"])),
+            Err(ReplyError::WrongArity("hget"))
+        );
+        assert_eq!(
+            validate(&cmd(&["HDEL", "h", "f", "g"])),
+            Err(ReplyError::WrongArity("hdel"))
+        );
+    }
+}

@@ -10,6 +10,7 @@ pub mod config;
 pub mod detect;
 pub mod error;
 pub mod mask;
+pub mod policy;
 pub mod server;
 pub mod session;
 pub mod upstream;

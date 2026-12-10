@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use pq_vault::config::Config;
+use pq_vault::policy::Policy;
 use pq_vault::server;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +29,8 @@ async fn main() -> anyhow::Result<()> {
 
     let path = config_path()?;
     let config = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    let policy = Policy::load(&config.policy_file)
+        .with_context(|| format!("loading {}", config.policy_file.display()))?;
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -36,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
         upstream = %config.upstream.addr,
         pool_size = config.upstream.pool_size,
         users = config.users.len(),
+        policy_rules = policy.rules().len(),
         "PQ-Vault listening"
     );
 

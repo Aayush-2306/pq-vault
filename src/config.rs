@@ -8,7 +8,7 @@
 //!    closure over a map, so they never touch the process environment.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -41,6 +41,8 @@ pub struct FileConfig {
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: usize,
     pub default_user: String,
+    /// Path to policy.toml. A relative path is relative to pqv.toml's own directory.
+    pub policy_file: PathBuf,
     pub upstream: UpstreamConfig,
     pub users: Vec<FileUser>,
 }
@@ -95,6 +97,9 @@ pub struct Config {
     pub listen: SocketAddr,
     pub max_frame_bytes: usize,
     pub default_user: String,
+    /// As written in the file; [`Config::load`] makes a relative path relative to the
+    /// config file's directory.
+    pub policy_file: PathBuf,
     pub upstream: UpstreamConfig,
     pub users: Vec<User>,
 }
@@ -106,7 +111,9 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        Config::from_toml_str(&text, |var| std::env::var(var).ok())
+        let mut config = Config::from_toml_str(&text, |var| std::env::var(var).ok())?;
+        config.policy_file = relative_to_config(path, &config.policy_file);
+        Ok(config)
     }
 
     pub fn from_toml_str(
@@ -171,9 +178,19 @@ impl Config {
             listen: file.listen,
             max_frame_bytes: file.max_frame_bytes,
             default_user: file.default_user,
+            policy_file: file.policy_file,
             upstream: file.upstream,
             users,
         })
+    }
+}
+
+/// A relative `file` named in the config at `config_path` is relative to the config's own
+/// directory, so `policy_file = "policy.toml"` works whatever the working directory is.
+fn relative_to_config(config_path: &Path, file: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(dir) if file.is_relative() => dir.join(file),
+        _ => file.to_path_buf(),
     }
 }
 
@@ -185,6 +202,7 @@ mod tests {
     const VALID: &str = r#"
         listen = "127.0.0.1:6390"
         default_user = "analyst"
+        policy_file = "policy.toml"
 
         [upstream]
         addr = "127.0.0.1:6379"
@@ -239,6 +257,25 @@ mod tests {
         let lookup = env(&[("PQV_ADMIN_PASSWORD", "a"), ("PQV_ANALYST_PASSWORD", "b")]);
         let cfg = Config::from_toml_str(text, lookup).unwrap();
         assert_eq!(cfg.default_user, "analyst");
+        assert_eq!(cfg.policy_file, PathBuf::from("policy.toml"));
+    }
+
+    #[test]
+    fn policy_file_is_required() {
+        let text = VALID.replace("policy_file = \"policy.toml\"", "");
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err}");
+    }
+
+    #[test]
+    fn relative_policy_file_is_resolved_next_to_the_config() {
+        let config = PathBuf::from("config").join("pqv.toml");
+        assert_eq!(
+            relative_to_config(&config, Path::new("policy.toml")),
+            PathBuf::from("config").join("policy.toml")
+        );
+        let absolute = std::env::temp_dir().join("policy.toml");
+        assert_eq!(relative_to_config(&config, &absolute), absolute);
     }
 
     #[test]

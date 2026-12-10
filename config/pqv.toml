@@ -5,6 +5,7 @@
 listen = "127.0.0.1:6390"
 max_frame_bytes = 1048576          # 1 MiB per request; a bigger one gets an error and the connection closes
 default_user = "analyst"           # checked by single-argument AUTH <password> (redis-cli -a, redis-benchmark -a)
+policy_file = "policy.toml"        # relative to this file's directory
 
 [upstream]
 addr = "127.0.0.1:6379"            # blobasaur; 127.0.0.1 not "localhost" (Windows may try ::1 first)

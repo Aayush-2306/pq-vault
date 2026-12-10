@@ -28,6 +28,7 @@ pub fn config(upstream: SocketAddr, max_frame_bytes: usize) -> Config {
         listen = "127.0.0.1:0"
         max_frame_bytes = {max_frame_bytes}
         default_user = "analyst"
+        policy_file = "unused-in-tests.toml"
 
         [upstream]
         addr = "{upstream}"

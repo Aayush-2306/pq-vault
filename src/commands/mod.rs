@@ -229,6 +229,7 @@ pub(crate) mod test_support {
         let toml = r#"
             listen = "127.0.0.1:6390"
             default_user = "analyst"
+            policy_file = "policy.toml"
             [upstream]
             addr = "127.0.0.1:9"
             [[users]]

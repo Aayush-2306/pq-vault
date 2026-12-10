@@ -1,0 +1,23 @@
+# PQ-Vault data policy: what happens to values written under each key prefix.
+#
+# Actions:
+#   allow   store the value unchanged
+#   redact  replace detected PII with typed placeholders (<IN_AADHAAR>, <IN_PAN>, <CARD>,
+#           <PHONE_IN>, <EMAIL>) before the value reaches the store
+#   encrypt (Phase 3) the proxy refuses to start if any rule uses it before then
+#
+# The longest matching prefix wins; keys matching no rule get default_action.
+# For HSET, rules match the hash key (blobasaur's namespace), not the field.
+# subject_from extracts the data subject's id from the key ({id} marks it); it is
+# validated now and used for crypto-shredding from Phase 3.
+
+default_action = "allow"
+
+[[rules]]
+prefix = "user:"
+action = "redact"
+subject_from = "user:{id}:"
+
+[[rules]]
+prefix = "ticket:"
+action = "redact"

@@ -25,8 +25,10 @@ use crate::error::ReplyError;
 use crate::mask;
 use crate::policy::Action;
 
-/// Values larger than this are scanned with `spawn_blocking`. Smaller scans take well
-/// under a millisecond, so moving them to another thread would cost more than it saves.
+/// Values larger than this are scanned with `spawn_blocking`. Scanning 64 KiB of ordinary
+/// text takes under half a millisecond (crafted digit-dense input: about 10 ms; see
+/// `bench/results/phase2-detect.md`), so for smaller values a thread hand-off would cost
+/// about as much as it saves.
 pub const BLOCKING_SCAN_BYTES: usize = 64 * 1024;
 
 /// Counters for the whole process, logged at shutdown.

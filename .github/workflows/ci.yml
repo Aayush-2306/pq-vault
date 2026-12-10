@@ -38,7 +38,13 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
+      # Twice: with all features, so the benchmark (needs `synthetic`) is compiled too, and
+      # without, so code gated on the feature doesn't hide a warning in the normal build.
+      # Separate steps: pwsh only fails a step on the last command's exit code.
+      - name: Clippy (all features)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit and integration tests (fake upstream)

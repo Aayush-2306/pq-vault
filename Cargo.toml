@@ -32,3 +32,8 @@ zeroize = "1.9.2"
 [dev-dependencies]
 criterion = "0.7.0"
 redis = { version = "1.8.4", features = ["tokio-comp"] }
+
+[[bench]]
+name = "detect"
+harness = false
+required-features = ["synthetic"]

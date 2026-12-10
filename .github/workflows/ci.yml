@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh # same PowerShell syntax on both OSes
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit and integration tests (fake upstream)
+        run: cargo test
+
+      # Windows runners cannot run Linux containers, so real-blobasaur tests run on Linux only.
+      # blobasaur is started with docker compose rather than a `services:` container,
+      # because a service container starts before checkout and cannot mount our config.
+      - name: Start blobasaur
+        if: runner.os == 'Linux'
+        run: |
+          docker compose up -d
+          $deadline = (Get-Date).AddSeconds(30)
+          while ($true) {
+            try {
+              $tcp = [System.Net.Sockets.TcpClient]::new('127.0.0.1', 6379)
+              $tcp.Dispose()
+              break
+            } catch {
+              if ((Get-Date) -gt $deadline) {
+                docker compose logs
+                throw 'blobasaur did not open port 6379 within 30 s'
+              }
+              Start-Sleep -Seconds 1
+            }
+          }
+
+      - name: End-to-end tests (real blobasaur)
+        if: runner.os == 'Linux'
+        run: cargo test --test blobasaur -- --ignored
+
+      - name: blobasaur logs on failure
+        if: failure() && runner.os == 'Linux'
+        run: docker compose logs

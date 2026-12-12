@@ -73,6 +73,10 @@ pub enum ReplyError {
 
     #[error("ERR upstream unavailable")]
     UpstreamUnavailable,
+
+    /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
+    #[error("ERR internal error")]
+    Internal,
 }
 
 impl ReplyError {
@@ -107,6 +111,36 @@ fn sanitise(text: &str, max: usize) -> String {
             }
         })
         .collect()
+}
+
+/// A problem with `policy.toml`. Stops startup.
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("cannot read policy file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("invalid policy file: {0}")]
+    Parse(#[from] toml::de::Error),
+
+    /// `place` says where: `rule for prefix "user:" uses action` or `default_action is`.
+    #[error("policy {place} \"encrypt\": encrypt arrives in Phase 3")]
+    EncryptNotYetSupported { place: String },
+
+    #[error("policy has more than one rule for prefix \"{0}\"")]
+    DuplicatePrefix(String),
+
+    #[error("policy rule prefix must not be empty (use default_action instead)")]
+    EmptyPrefix,
+
+    #[error("policy rule for prefix \"{prefix}\": invalid subject_from \"{pattern}\": {reason}")]
+    InvalidSubject {
+        prefix: String,
+        pattern: String,
+        reason: &'static str,
+    },
 }
 
 /// A failure talking to the upstream store (blobasaur).

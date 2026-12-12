@@ -2,16 +2,22 @@
 //!
 //! blobasaur treats the hash key as a namespace and takes one field per call, so
 //! `HSET key field value` has exactly three arguments.
+//!
+//! HSET's value goes through [`scan::protect`](super::scan::protect). Policy rules match
+//! the hash key (the namespace, `args[0]`); the field name is not scanned.
 
 use redis_protocol::resp2::types::BytesFrame;
 
-use super::{Command, forward};
+use super::{Command, Shared, forward, scan};
 use crate::error::ReplyError;
-use crate::upstream::Upstream;
 
-pub async fn handle(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
+pub async fn handle(cmd: &Command, shared: &Shared) -> Result<BytesFrame, ReplyError> {
     validate(cmd)?;
-    forward(cmd, upstream).await
+    if cmd.name == "HSET" {
+        let protected = scan::protect(cmd, 0, 2, shared).await?;
+        return forward(&protected, &shared.upstream).await;
+    }
+    forward(cmd, &shared.upstream).await
 }
 
 fn validate(cmd: &Command) -> Result<(), ReplyError> {

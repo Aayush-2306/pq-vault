@@ -6,12 +6,18 @@ rust-version = "1.85"
 description = "Post-quantum privacy gateway for Redis-protocol data stores"
 publish = false
 
+[features]
+# Synthetic PII generator (valid checksums, reserved domains) for benches and tooling.
+# Unit tests get it automatically through cfg(test).
+synthetic = []
+
 [dependencies]
 anyhow = "1.0.105"
 bytes = "1.12.2"
 dotenvy = "0.15.7"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes", "codec"] }
+regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 subtle = "2.6.1"
@@ -24,4 +30,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 zeroize = "1.9.2"
 
 [dev-dependencies]
+criterion = "0.7.0"
 redis = { version = "1.8.4", features = ["tokio-comp"] }
+
+[[bench]]
+name = "detect"
+harness = false
+required-features = ["synthetic"]

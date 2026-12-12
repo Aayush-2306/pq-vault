@@ -10,7 +10,10 @@ use tracing::{info, warn};
 
 use crate::auth::Authenticator;
 use crate::commands::Shared;
+use crate::commands::scan::Stats;
 use crate::config::Config;
+use crate::detect::Detector;
+use crate::policy::Policy;
 use crate::session;
 use crate::upstream::Upstream;
 
@@ -19,10 +22,19 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serve clients on `listener` until `shutdown` is cancelled, then wait (bounded)
 /// for open sessions to finish their current command.
-pub async fn run(listener: TcpListener, config: Config, shutdown: CancellationToken) {
+pub async fn run(
+    listener: TcpListener,
+    config: Config,
+    policy: Policy,
+    detector: Detector,
+    shutdown: CancellationToken,
+) {
     let shared = Arc::new(Shared {
         auth: Authenticator::new(&config),
         upstream: Upstream::new(&config.upstream),
+        policy,
+        detector: Arc::new(detector),
+        stats: Stats::default(),
     });
     let sessions = TaskTracker::new();
 
@@ -60,6 +72,12 @@ pub async fn run(listener: TcpListener, config: Config, shutdown: CancellationTo
     {
         warn!("sessions still open after {DRAIN_TIMEOUT:?}; exiting anyway");
     }
+    info!(
+        values_redacted = shared.stats.values_redacted(),
+        non_utf8_skipped = shared.stats.non_utf8_skipped(),
+        blocking_scans = shared.stats.blocking_scans(),
+        "redaction totals"
+    );
 }
 
 #[cfg(test)]
@@ -77,7 +95,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let token = CancellationToken::new();
-        let server = tokio::spawn(run(listener, config(), token.clone()));
+        let server = tokio::spawn(run(
+            listener,
+            config(),
+            Policy::allow_all(),
+            Detector::new().unwrap(),
+            token.clone(),
+        ));
 
         // Two clients at once, each served by its own task.
         let mut a = Framed::new(TcpStream::connect(addr).await.unwrap(), Resp2::default());

@@ -25,17 +25,17 @@ use crate::error::ReplyError;
 use crate::mask;
 use crate::policy::Action;
 
-/// Values larger than this are scanned with `spawn_blocking`. Scanning 64 KiB of ordinary
-/// text takes under half a millisecond (crafted digit-dense input: about 10 ms; see
-/// `bench/results/phase2-detect.md`), so for smaller values a thread hand-off would cost
-/// about as much as it saves.
-pub const BLOCKING_SCAN_BYTES: usize = 64 * 1024;
+/// Values larger than this are scanned with `spawn_blocking`. Up to 8 KiB, a scan blocks the
+/// session's runtime thread for at most about 1.3 ms, even on crafted digit-dense input
+/// (about 0.1 ms on ordinary text; see `bench/results/phase2-detect.md`).
+pub const BLOCKING_SCAN_BYTES: usize = 8 * 1024;
 
 /// Counters for the whole process, logged at shutdown.
 #[derive(Debug, Default)]
 pub struct Stats {
     values_redacted: AtomicU64,
     non_utf8_skipped: AtomicU64,
+    blocking_scans: AtomicU64,
 }
 
 impl Stats {
@@ -47,6 +47,11 @@ impl Stats {
     /// Values under a `redact` rule that weren't scanned because they aren't UTF-8.
     pub fn non_utf8_skipped(&self) -> u64 {
         self.non_utf8_skipped.load(Ordering::Relaxed)
+    }
+
+    /// Values over [`BLOCKING_SCAN_BYTES`], scanned on tokio's blocking pool.
+    pub fn blocking_scans(&self) -> u64 {
+        self.blocking_scans.load(Ordering::Relaxed)
     }
 }
 
@@ -96,6 +101,7 @@ fn scan(detector: &Detector, value: &[u8]) -> Scan {
 
 async fn redact_value(command: &str, value: &Bytes, shared: &Shared) -> Result<Bytes, ReplyError> {
     let result = if value.len() > BLOCKING_SCAN_BYTES {
+        shared.stats.blocking_scans.fetch_add(1, Ordering::Relaxed);
         let detector = Arc::clone(&shared.detector);
         let owned = value.clone();
         tokio::task::spawn_blocking(move || scan(&detector, &owned))
@@ -242,6 +248,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value_of(&out, 1), format!("{filler}{REDACTED}").as_bytes());
+        assert_eq!(shared.stats.blocking_scans(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_values_over_8_kib_take_the_blocking_path() {
+        let shared = shared_with_policy(POLICY);
+        // Ends with a phone number, so both sizes are redacted the same way.
+        let value = |len: usize| format!("{} 9876543210", "x".repeat(len - 11));
+
+        let at_limit = value(BLOCKING_SCAN_BYTES);
+        assert_eq!(at_limit.len(), 8 * 1024);
+        let out = protect(&cmd(&["SET", "user:1", &at_limit]), 0, 1, &shared)
+            .await
+            .unwrap();
+        assert!(out.args[1].ends_with(b" <PHONE_IN>"));
+        assert_eq!(shared.stats.blocking_scans(), 0, "8 KiB is scanned inline");
+
+        let just_over = value(BLOCKING_SCAN_BYTES + 1);
+        let out = protect(&cmd(&["SET", "user:1", &just_over]), 0, 1, &shared)
+            .await
+            .unwrap();
+        assert!(out.args[1].ends_with(b" <PHONE_IN>"));
+        assert_eq!(shared.stats.blocking_scans(), 1, "8 KiB + 1 byte is not");
     }
 
     #[test]

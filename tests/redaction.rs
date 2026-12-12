@@ -113,14 +113,14 @@ async fn value_without_pii_is_stored_unchanged() {
     assert_eq!(fake.received()[0], vec!["SET", "user:3:status", value]);
 }
 
-/// Over 64 KiB, the scan runs on tokio's blocking pool. The result must be the same.
+/// Over 8 KiB, the scan runs on tokio's blocking pool. The result must be the same.
 #[tokio::test]
 async fn large_value_is_redacted() {
     let (fake, mut c) = start().await;
 
     let filler = "lorem ipsum ".repeat(8 * 1024); // ~96 KiB
     let value = format!("{filler}{}", note());
-    assert!(value.len() > 64 * 1024);
+    assert!(value.len() > 8 * 1024);
 
     assert_eq!(c.call(&["SET", "user:5:big", &value]).await, simple("OK"));
     assert_eq!(

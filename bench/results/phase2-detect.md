@@ -15,10 +15,12 @@
 | `adversarial`: short digit groups separated by single spaces, plus spaced 12-digit numbers that fail Verhoeff | 163 ms | 6.1 | 6.4 |
 | `detect_and_redact`: `prose_with_pii` plus building the redacted copy | 13.1 ms | 76.3 | 80.0 |
 
-Values up to 64 KiB are scanned on the session's task. At these rates that takes about
-0.4 ms for prose, and about 10 ms in the adversarial worst case. Larger values go to tokio's
-blocking pool. A maximum-size request (`max_frame_bytes`, 1 MiB by default) costs at most
-about 165 ms of CPU on one blocking thread.
+Values up to 8 KiB (`BLOCKING_SCAN_BYTES`) are scanned on the session's task. At these
+rates that takes about 0.1 ms for prose and about 1.3 ms in the adversarial worst case.
+Larger values go to tokio's blocking pool. (The threshold was 64 KiB at first, which meant
+up to about 10 ms on a runtime thread for crafted input.) A maximum-size request
+(`max_frame_bytes`, 1 MiB by default) costs at most about 165 ms of CPU on one blocking
+thread.
 
 ## The adversarial case before and after
 

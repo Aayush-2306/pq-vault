@@ -82,7 +82,8 @@ under a `redact` prefix should quote such fields.
 
 Detection is linear in the value's size. On a laptop it runs at about 80–190 MB/s on
 ordinary text and about 6 MB/s on crafted digit-dense input
-(`bench/results/phase2-detect.md`). Values over 64 KiB are scanned on tokio's blocking
-pool. A client sending maximum-size (1 MiB) crafted values can therefore use about 165 ms
-of CPU per request; it must have logged in first. If a scan task fails, the command fails
+(`bench/results/phase2-detect.md`). Values over 8 KiB are scanned on tokio's blocking
+pool, so a scan holds a runtime thread for at most about 1.3 ms, even on crafted input.
+A client sending maximum-size (1 MiB) crafted values can still use about 165 ms of CPU per
+request on a blocking thread; it must have logged in first. If a scan task fails, the command fails
 with `ERR internal error` and nothing is forwarded.

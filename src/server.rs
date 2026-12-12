@@ -75,6 +75,7 @@ pub async fn run(
     info!(
         values_redacted = shared.stats.values_redacted(),
         non_utf8_skipped = shared.stats.non_utf8_skipped(),
+        blocking_scans = shared.stats.blocking_scans(),
         "redaction totals"
     );
 }

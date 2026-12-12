@@ -341,6 +341,20 @@ mod tests {
         assert_eq!(to_end.subject_id(b"user:42"), Some(&b"42"[..]));
     }
 
+    /// blobasaur hash keys can't contain ':', so hashes use `user_{id}`: nothing after
+    /// `{id}`, and the id is the rest of the key.
+    #[test]
+    fn shipped_user_underscore_rule_takes_the_rest_of_the_key_as_id() {
+        let p = policy(include_str!("../config/policy.toml"));
+        let rule = p.rule_for(b"user_42").unwrap();
+        assert_eq!(rule.prefix, "user_");
+        assert_eq!(rule.action, Action::Redact);
+        let subject = rule.subject.as_ref().unwrap();
+        assert_eq!(subject.subject_id(b"user_42"), Some(&b"42"[..]));
+        assert_eq!(subject.subject_id(b"user_abc_9"), Some(&b"abc_9"[..]));
+        assert_eq!(subject.subject_id(b"user_"), None); // empty id
+    }
+
     #[test]
     fn allow_all_allows_everything() {
         assert_eq!(Policy::allow_all().action_for(b"user:1"), Action::Allow);

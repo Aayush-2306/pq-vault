@@ -1,9 +1,13 @@
 //! TLS for the client listener: rustls with the aws-lc-rs provider, TLS 1.3 only.
 //!
 //! Key exchange:
-//! - By default the server uses aws-lc-rs's default groups, in this preference order:
-//!   X25519MLKEM768 (hybrid post-quantum), then SECP384R1, X25519, SECP256R1. A client that
-//!   offers X25519MLKEM768 gets it; an older client falls back to a classical group.
+//! - By default the server accepts aws-lc-rs's default groups: X25519MLKEM768 (hybrid
+//!   post-quantum), SECP384R1, X25519 and SECP256R1. Which one a connection gets is decided
+//!   by rustls's server ranking, not by the order of that list: post-quantum groups first,
+//!   then P-384, then X25519 and P-256; ties go by the client's order. So a client that
+//!   supports X25519MLKEM768 always gets it, and a classical client gets P-384 if it lists
+//!   it. Either may take a HelloRetryRequest if the client's key share was for another
+//!   group. OpenSSL 3.0 (redis:7) sends only an X25519 share, so it retries for P-384.
 //! - With `require_post_quantum`, X25519MLKEM768 is the only group, so a client that can't
 //!   use it fails the handshake. A client that supports it but sent a classical key share
 //!   first is asked for the right one (a TLS 1.3 HelloRetryRequest).
@@ -66,8 +70,8 @@ pub enum TlsError {
     Generate(#[from] rcgen::Error),
 }
 
-/// The crypto provider: aws-lc-rs's defaults (X25519MLKEM768 preferred), or only
-/// X25519MLKEM768 when post-quantum key exchange is required.
+/// The crypto provider: aws-lc-rs's defaults (X25519MLKEM768 and classical groups), or
+/// only X25519MLKEM768 when post-quantum key exchange is required.
 pub fn provider(require_post_quantum: bool) -> CryptoProvider {
     let default = aws_lc_rs::default_provider();
     if require_post_quantum {

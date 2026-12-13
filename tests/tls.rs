@@ -25,7 +25,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::codec::Framed;
 
-use aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+use aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 
 struct Setup {
     proxy: SocketAddr,
@@ -192,6 +192,26 @@ async fn without_the_requirement_a_classical_client_falls_back_to_x25519() {
     let s = start(false).await;
     let stream = connect(&s, vec![X25519], "localhost").await.unwrap();
     assert_eq!(group_of(&stream), NamedGroup::X25519);
+}
+
+#[tokio::test]
+async fn a_classical_client_is_asked_for_p384_when_it_lists_it() {
+    // Like OpenSSL 3.0 (redis:7's redis-cli): lists several classical groups, sends an
+    // X25519 key share only. rustls ranks P-384 above X25519, so the server asks the
+    // client to retry with P-384. (Post-quantum groups rank above both.)
+    let s = start(false).await;
+    let mut config = client_config(&s.cert_pem, vec![X25519, SECP384R1]);
+    config.kx_selector = &FirstGroupShareOnly;
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect(s.proxy).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let stream = connector.connect(name, tcp).await.unwrap();
+
+    assert_eq!(group_of(&stream), NamedGroup::secp384r1);
+    assert_eq!(
+        stream.get_ref().1.handshake_kind(),
+        Some(HandshakeKind::FullWithHelloRetryRequest)
+    );
 }
 
 #[tokio::test]

@@ -4,9 +4,10 @@
 //! The longest matching prefix wins. Keys are compared as bytes, because Redis keys don't
 //! have to be UTF-8.
 //!
-//! The file may say `encrypt`, but encryption arrives in Phase 3, so loading such a policy
-//! fails with a clear error. The runtime [`Action`] type has no `Encrypt` variant at all, so
-//! the proxy can never silently fall back to another action.
+//! An `encrypt` rule must have `subject_from`: each value is encrypted under its subject's
+//! own key, so a rule that can't name the subject can't encrypt. For the same reason
+//! `default_action` can't be `encrypt` (a default has no subject pattern). Both are startup
+//! errors; the proxy never falls back to storing plaintext.
 
 use std::path::Path;
 
@@ -15,27 +16,21 @@ use serde::Deserialize;
 use crate::error::PolicyError;
 
 /// What the proxy does with a value before storing it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Action {
     /// Store unchanged.
     Allow,
     /// Replace detected PII with typed placeholders.
     Redact,
-}
-
-/// Actions as written in the file, including ones not implemented yet.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FileAction {
-    Allow,
-    Redact,
+    /// Store an encrypted envelope under the subject's own data key.
     Encrypt,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FilePolicy {
-    default_action: FileAction,
+    default_action: Action,
     #[serde(default)]
     rules: Vec<FileRule>,
 }
@@ -44,7 +39,7 @@ struct FilePolicy {
 #[serde(deny_unknown_fields)]
 struct FileRule {
     prefix: String,
-    action: FileAction,
+    action: Action,
     subject_from: Option<String>,
 }
 
@@ -136,7 +131,9 @@ impl Policy {
 
     pub fn from_toml_str(text: &str) -> Result<Policy, PolicyError> {
         let file: FilePolicy = toml::from_str(text)?;
-        let default_action = resolve_action(file.default_action, || "default_action is".into())?;
+        if file.default_action == Action::Encrypt {
+            return Err(PolicyError::EncryptDefault);
+        }
 
         let mut rules: Vec<Rule> = Vec::with_capacity(file.rules.len());
         for r in file.rules {
@@ -146,25 +143,30 @@ impl Policy {
             if rules.iter().any(|existing| existing.prefix == r.prefix) {
                 return Err(PolicyError::DuplicatePrefix(r.prefix));
             }
-            let action = resolve_action(r.action, || {
-                format!("rule for prefix \"{}\" uses action", r.prefix)
-            })?;
             let subject = r
                 .subject_from
                 .as_deref()
                 .map(|p| SubjectPattern::parse(&r.prefix, p))
                 .transpose()?;
+            if r.action == Action::Encrypt && subject.is_none() {
+                return Err(PolicyError::EncryptNeedsSubject(r.prefix));
+            }
             rules.push(Rule {
                 prefix: r.prefix,
-                action,
+                action: r.action,
                 subject,
             });
         }
         rules.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         Ok(Policy {
-            default_action,
+            default_action: file.default_action,
             rules,
         })
+    }
+
+    /// True if any rule encrypts, so the proxy needs its master key and keystore.
+    pub fn encrypts(&self) -> bool {
+        self.rules.iter().any(|r| r.action == Action::Encrypt)
     }
 
     /// The rule with the longest prefix matching `key`, if any.
@@ -178,19 +180,14 @@ impl Policy {
         self.rule_for(key).map_or(self.default_action, |r| r.action)
     }
 
+    /// The data subject's id in `key`, from the longest matching rule's `subject_from`.
+    /// `None` if no rule matches, the rule has no `subject_from`, or the key doesn't fit it.
+    pub fn subject_for<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        self.rule_for(key)?.subject.as_ref()?.subject_id(key)
+    }
+
     pub fn rules(&self) -> &[Rule] {
         &self.rules
-    }
-}
-
-fn resolve_action(
-    action: FileAction,
-    place: impl FnOnce() -> String,
-) -> Result<Action, PolicyError> {
-    match action {
-        FileAction::Allow => Ok(Action::Allow),
-        FileAction::Redact => Ok(Action::Redact),
-        FileAction::Encrypt => Err(PolicyError::EncryptNotYetSupported { place: place() }),
     }
 }
 
@@ -222,7 +219,8 @@ mod tests {
     #[test]
     fn shipped_policy_toml_parses() {
         let p = policy(include_str!("../config/policy.toml"));
-        assert_eq!(p.action_for(b"user:42:email"), Action::Redact);
+        assert_eq!(p.action_for(b"user:42:email"), Action::Encrypt);
+        assert_eq!(p.action_for(b"ticket:9"), Action::Redact);
         assert_eq!(p.action_for(b"cache:x"), Action::Allow);
     }
 
@@ -248,7 +246,24 @@ mod tests {
     }
 
     #[test]
-    fn encrypt_rule_refuses_to_load() {
+    fn encrypt_rule_with_a_subject_loads() {
+        let p = policy(
+            r#"
+            default_action = "allow"
+            [[rules]]
+            prefix = "user:"
+            action = "encrypt"
+            subject_from = "user:{id}:"
+        "#,
+        );
+        assert_eq!(p.action_for(b"user:42:note"), Action::Encrypt);
+        assert_eq!(p.subject_for(b"user:42:note"), Some(&b"42"[..]));
+        assert!(p.encrypts());
+        assert!(!policy(SAMPLE).encrypts());
+    }
+
+    #[test]
+    fn encrypt_rule_without_a_subject_is_rejected() {
         let text = r#"
             default_action = "allow"
             [[rules]]
@@ -257,15 +272,15 @@ mod tests {
         "#;
         assert_eq!(
             error(text),
-            r#"policy rule for prefix "user:" uses action "encrypt": encrypt arrives in Phase 3"#
+            r#"policy rule for prefix "user:" uses "encrypt" but has no subject_from"#
         );
     }
 
     #[test]
-    fn encrypt_default_refuses_to_load() {
+    fn encrypt_default_is_rejected() {
         assert_eq!(
             error(r#"default_action = "encrypt""#),
-            r#"policy default_action is "encrypt": encrypt arrives in Phase 3"#
+            r#"policy default_action cannot be "encrypt" (a default has no subject_from)"#
         );
     }
 
@@ -348,11 +363,28 @@ mod tests {
         let p = policy(include_str!("../config/policy.toml"));
         let rule = p.rule_for(b"user_42").unwrap();
         assert_eq!(rule.prefix, "user_");
-        assert_eq!(rule.action, Action::Redact);
+        assert_eq!(rule.action, Action::Encrypt);
         let subject = rule.subject.as_ref().unwrap();
         assert_eq!(subject.subject_id(b"user_42"), Some(&b"42"[..]));
         assert_eq!(subject.subject_id(b"user_abc_9"), Some(&b"abc_9"[..]));
         assert_eq!(subject.subject_id(b"user_"), None); // empty id
+    }
+
+    #[test]
+    fn subject_for_uses_the_longest_matching_rule() {
+        let p = policy(SAMPLE);
+        assert_eq!(p.subject_for(b"user:42:note"), Some(&b"42"[..]));
+        assert_eq!(
+            p.subject_for(b"user:public:banner"),
+            None,
+            "rule has no subject_from"
+        );
+        assert_eq!(
+            p.subject_for(b"user:42"),
+            None,
+            "key doesn't fit user:{{id}}:"
+        );
+        assert_eq!(p.subject_for(b"session:1"), None, "no rule");
     }
 
     #[test]

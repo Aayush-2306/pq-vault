@@ -10,7 +10,9 @@
 //! 3. **Arguments valid?** Checked by the handler before forwarding, so the proxy knows
 //!    exactly what it is passing on.
 //! 4. **Value safe?** For SET and HSET, the policy rule for the key decides whether the
-//!    value is forwarded as is or redacted first ([`scan`]).
+//!    value is forwarded as is, redacted or encrypted first ([`scan::protect`]).
+//! 5. **Reply safe?** For GET and HGET, envelopes are decrypted and verified, and the
+//!    session's role decides between the plaintext and a masked copy ([`scan::reveal`]).
 
 mod hashes;
 pub mod scan;
@@ -24,6 +26,8 @@ use redis_protocol::resp2::types::BytesFrame;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthedUser, Authenticator};
+use crate::config::Role;
+use crate::crypto::Keystore;
 use crate::detect::Detector;
 use crate::error::ReplyError;
 use crate::policy::Policy;
@@ -36,6 +40,8 @@ pub struct Shared {
     pub policy: Policy,
     /// In an `Arc` so a large value can be scanned on the blocking pool.
     pub detector: Arc<Detector>,
+    /// Present when the policy has an `encrypt` rule.
+    pub keystore: Option<Arc<Keystore>>,
     pub stats: scan::Stats,
 }
 
@@ -128,9 +134,9 @@ async fn handle(
 
         // Validated, then forwarded to the upstream store.
         "SET" | "GET" | "DEL" | "EXISTS" | "TTL" | "EXPIRE" => {
-            strings::handle(&cmd, shared).await?
+            strings::handle(&cmd, role(state)?, shared).await?
         }
-        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, shared).await?,
+        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, role(state)?, shared).await?,
 
         _ => return Err(ReplyError::unsupported(&cmd.name)),
     };
@@ -195,6 +201,15 @@ fn client(cmd: &Command) -> Result<BytesFrame, ReplyError> {
 ///
 /// Logs carry the command name (always an allowlisted one here), latency and error
 /// kind only: never arguments, keys or values.
+/// The session's role. Always present past the auth gate.
+fn role(state: &SessionState) -> Result<Role, ReplyError> {
+    state
+        .user
+        .as_ref()
+        .map(|u| u.role)
+        .ok_or(ReplyError::NoAuth)
+}
+
 pub(crate) async fn forward(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
     let started = Instant::now();
     match upstream.request(cmd.to_frame()).await {
@@ -270,6 +285,17 @@ pub(crate) mod test_support {
         shared_with(Policy::from_toml_str(toml).unwrap())
     }
 
+    /// Like [`shared`], with `policy` and a keystore in a temporary directory (kept alive
+    /// by the returned `TempDir`) under a new random master key.
+    pub fn shared_with_keystore(policy: Policy) -> (tempfile::TempDir, Shared) {
+        let dir = tempfile::tempdir().unwrap();
+        let master = crate::crypto::MasterKey::generate().unwrap();
+        let keystore = Keystore::open(&dir.path().join("ks.redb"), master, 100).unwrap();
+        let mut shared = shared_with(policy);
+        shared.keystore = Some(Arc::new(keystore));
+        (dir, shared)
+    }
+
     fn shared_with(policy: Policy) -> Shared {
         let cfg = config();
         Shared {
@@ -277,6 +303,7 @@ pub(crate) mod test_support {
             upstream: Upstream::new(&cfg.upstream),
             policy,
             detector: Arc::new(Detector::new().unwrap()),
+            keystore: None,
             stats: scan::Stats::default(),
         }
     }

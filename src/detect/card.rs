@@ -70,7 +70,7 @@ fn luhn_sum(digits: &[u8], double_rightmost: bool) -> u32 {
 
 /// True if `digits`, including its last check digit, passes Luhn.
 pub(crate) fn luhn_valid(digits: &[u8]) -> bool {
-    luhn_sum(digits, false) % 10 == 0
+    luhn_sum(digits, false).is_multiple_of(10)
 }
 
 /// The Luhn check digit to append to `payload`.

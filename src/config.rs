@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 use crate::auth::PasswordDigest;
 use crate::error::ConfigError;
 
-/// A user's role decides what they may see. Phase 1 stores it; Phase 3 uses it for reads.
+/// A user's role decides what they may read: an admin gets decrypted values, an analyst a
+/// masked copy (see `commands::scan::reveal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -45,6 +46,21 @@ pub struct FileConfig {
     pub policy_file: PathBuf,
     pub upstream: UpstreamConfig,
     pub users: Vec<FileUser>,
+    /// Required when the policy has an `encrypt` rule.
+    pub crypto: Option<CryptoConfig>,
+}
+
+/// Where the encryption keys live. Relative paths are relative to pqv.toml's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoConfig {
+    /// The passphrase-protected master key, made with `pq-vault keygen`.
+    pub master_key_file: PathBuf,
+    /// The redb file of wrapped per-subject data keys. Created if missing.
+    pub keystore_file: PathBuf,
+    /// How many unwrapped data keys to keep in memory. 0 disables the cache.
+    #[serde(default = "default_dek_cache_entries")]
+    pub dek_cache_entries: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +84,9 @@ pub struct UpstreamConfig {
     pub request_timeout_ms: u64,
 }
 
+fn default_dek_cache_entries() -> usize {
+    10_000
+}
 fn default_max_frame_bytes() -> usize {
     1024 * 1024
 }
@@ -102,6 +121,7 @@ pub struct Config {
     pub policy_file: PathBuf,
     pub upstream: UpstreamConfig,
     pub users: Vec<User>,
+    pub crypto: Option<CryptoConfig>,
 }
 
 impl Config {
@@ -113,6 +133,10 @@ impl Config {
         })?;
         let mut config = Config::from_toml_str(&text, |var| std::env::var(var).ok())?;
         config.policy_file = relative_to_config(path, &config.policy_file);
+        if let Some(crypto) = &mut config.crypto {
+            crypto.master_key_file = relative_to_config(path, &crypto.master_key_file);
+            crypto.keystore_file = relative_to_config(path, &crypto.keystore_file);
+        }
         Ok(config)
     }
 
@@ -181,6 +205,7 @@ impl Config {
             policy_file: file.policy_file,
             upstream: file.upstream,
             users,
+            crypto: file.crypto,
         })
     }
 }
@@ -258,6 +283,36 @@ mod tests {
         let cfg = Config::from_toml_str(text, lookup).unwrap();
         assert_eq!(cfg.default_user, "analyst");
         assert_eq!(cfg.policy_file, PathBuf::from("policy.toml"));
+        let crypto = cfg.crypto.unwrap();
+        assert_eq!(
+            crypto.master_key_file,
+            Path::new("..").join("keys").join("master.key")
+        );
+        assert_eq!(
+            crypto.keystore_file,
+            Path::new("..").join("data").join("keystore.redb")
+        );
+        assert_eq!(crypto.dek_cache_entries, 10_000);
+    }
+
+    #[test]
+    fn crypto_section_is_optional_and_defaults_the_cache_size() {
+        let cfg = Config::from_toml_str(VALID, both_passwords()).unwrap();
+        assert_eq!(cfg.crypto, None);
+
+        let text = format!(
+            "{VALID}\n[crypto]\nmaster_key_file = \"k.key\"\nkeystore_file = \"ks.redb\"\n"
+        );
+        let crypto = Config::from_toml_str(&text, both_passwords())
+            .unwrap()
+            .crypto
+            .unwrap();
+        assert_eq!(crypto.master_key_file, PathBuf::from("k.key"));
+        assert_eq!(crypto.dek_cache_entries, 10_000);
+
+        let typo = text.replace("keystore_file", "keystore_path");
+        let err = Config::from_toml_str(&typo, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err}");
     }
 
     #[test]

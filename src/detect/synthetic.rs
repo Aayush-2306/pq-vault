@@ -134,7 +134,7 @@ pub fn text(size: usize, seed: u64) -> String {
     let mut n = 0u64;
     while out.len() < size {
         n += 1;
-        if n % 20 == 0 {
+        if n.is_multiple_of(20) {
             let item = match (n / 20) % 7 {
                 0 => aadhaar(&mut rng),
                 1 => {
@@ -154,7 +154,7 @@ pub fn text(size: usize, seed: u64) -> String {
         } else {
             out.push_str(rng.pick(WORDS));
         }
-        out.push_str(if n % 13 == 0 { ". " } else { " " });
+        out.push_str(if n.is_multiple_of(13) { ". " } else { " " });
     }
     out
 }

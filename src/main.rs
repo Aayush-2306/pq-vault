@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use pq_vault::config::Config;
+use pq_vault::crypto::{Keystore, MasterKey};
 use pq_vault::detect::Detector;
 use pq_vault::policy::Policy;
 use pq_vault::server;
@@ -9,8 +11,12 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
 
 const DEFAULT_CONFIG: &str = "config/pqv.toml";
+const PASSPHRASE_ENV: &str = "PQV_MASTER_PASSPHRASE";
+const USAGE: &str = "usage: pq-vault [--config <path>]        start the proxy (default config: config/pqv.toml)
+       pq-vault keygen --out <path>      create a master key file (passphrase from PQV_MASTER_PASSPHRASE)";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,11 +34,18 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let path = config_path()?;
-    let config = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    match parse_args()? {
+        Cli::Keygen { out } => keygen(&out),
+        Cli::Serve { config } => serve(&config).await,
+    }
+}
+
+async fn serve(path: &Path) -> anyhow::Result<()> {
+    let config = Config::load(path).with_context(|| format!("loading {}", path.display()))?;
     let policy = Policy::load(&config.policy_file)
         .with_context(|| format!("loading {}", config.policy_file.display()))?;
     let detector = Detector::new().context("compiling PII detector patterns")?;
+    let keystore = open_keystore(&config, &policy).await?;
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -42,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
         pool_size = config.upstream.pool_size,
         users = config.users.len(),
         policy_rules = policy.rules().len(),
+        encryption = keystore.is_some(),
         "PQ-Vault listening"
     );
 
@@ -57,17 +71,71 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    server::run(listener, config, policy, detector, shutdown).await;
+    server::run(listener, config, policy, detector, keystore, shutdown).await;
     info!("stopped");
     Ok(())
 }
 
-/// `--config <path>`, defaulting to `config/pqv.toml`.
-fn config_path() -> anyhow::Result<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next(), args.next()) {
-        (None, _, _) => Ok(PathBuf::from(DEFAULT_CONFIG)),
-        (Some("--config"), Some(path), None) => Ok(PathBuf::from(path)),
-        _ => bail!("usage: pq-vault [--config <path>]   (default: {DEFAULT_CONFIG})"),
+/// Load the master key and open the keystore if pqv.toml has a `[crypto]` section.
+///
+/// The keys are loaded whenever the section is there, even if no rule encrypts now, so
+/// values encrypted under an earlier policy stay readable.
+async fn open_keystore(config: &Config, policy: &Policy) -> anyhow::Result<Option<Arc<Keystore>>> {
+    let Some(crypto) = config.crypto.clone() else {
+        if policy.encrypts() {
+            bail!("the policy has encrypt rules, so pqv.toml needs a [crypto] section");
+        }
+        return Ok(None);
+    };
+    let passphrase = passphrase_from_env()?;
+    // Argon2id (64 MiB, a few hundred ms) and redb file access: off the runtime threads.
+    let keystore = tokio::task::spawn_blocking(move || -> anyhow::Result<Keystore> {
+        let master = MasterKey::load(&crypto.master_key_file, &passphrase)
+            .with_context(|| format!("loading {}", crypto.master_key_file.display()))?;
+        Keystore::open(&crypto.keystore_file, master, crypto.dek_cache_entries)
+            .with_context(|| format!("opening keystore {}", crypto.keystore_file.display()))
+    })
+    .await
+    .context("loading the encryption keys")??;
+    info!("master key loaded, keystore open");
+    Ok(Some(Arc::new(keystore)))
+}
+
+/// Create the master key file. Never overwrites an existing one.
+fn keygen(out: &Path) -> anyhow::Result<()> {
+    let passphrase = passphrase_from_env()?;
+    MasterKey::create(out, &passphrase)
+        .with_context(|| format!("creating master key {}", out.display()))?;
+    info!(path = %out.display(), "master key created; keep it and the passphrase safe");
+    Ok(())
+}
+
+/// The master key passphrase, from the environment (or `.env`). Never logged.
+fn passphrase_from_env() -> anyhow::Result<Zeroizing<String>> {
+    match std::env::var(PASSPHRASE_ENV) {
+        Ok(value) if !value.is_empty() => Ok(Zeroizing::new(value)),
+        _ => bail!("{PASSPHRASE_ENV} is not set (put it in .env or the shell)"),
+    }
+}
+
+enum Cli {
+    Serve { config: PathBuf },
+    Keygen { out: PathBuf },
+}
+
+fn parse_args() -> anyhow::Result<Cli> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => Ok(Cli::Serve {
+            config: PathBuf::from(DEFAULT_CONFIG),
+        }),
+        ["--config", path] => Ok(Cli::Serve {
+            config: PathBuf::from(path),
+        }),
+        ["keygen", "--out", path] => Ok(Cli::Keygen {
+            out: PathBuf::from(path),
+        }),
+        _ => bail!("{USAGE}"),
     }
 }

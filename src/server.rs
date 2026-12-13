@@ -12,6 +12,7 @@ use crate::auth::Authenticator;
 use crate::commands::Shared;
 use crate::commands::scan::Stats;
 use crate::config::Config;
+use crate::crypto::Keystore;
 use crate::detect::Detector;
 use crate::policy::Policy;
 use crate::session;
@@ -27,6 +28,7 @@ pub async fn run(
     config: Config,
     policy: Policy,
     detector: Detector,
+    keystore: Option<Arc<Keystore>>,
     shutdown: CancellationToken,
 ) {
     let shared = Arc::new(Shared {
@@ -34,6 +36,7 @@ pub async fn run(
         upstream: Upstream::new(&config.upstream),
         policy,
         detector: Arc::new(detector),
+        keystore,
         stats: Stats::default(),
     });
     let sessions = TaskTracker::new();
@@ -76,6 +79,9 @@ pub async fn run(
         values_redacted = shared.stats.values_redacted(),
         non_utf8_skipped = shared.stats.non_utf8_skipped(),
         blocking_scans = shared.stats.blocking_scans(),
+        values_encrypted = shared.stats.values_encrypted(),
+        erased_reads = shared.stats.erased_reads(),
+        integrity_failures = shared.stats.integrity_failures(),
         "redaction totals"
     );
 }
@@ -100,6 +106,7 @@ mod tests {
             config(),
             Policy::allow_all(),
             Detector::new().unwrap(),
+            None,
             token.clone(),
         ));
 

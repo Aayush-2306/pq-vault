@@ -2,7 +2,7 @@
 name = "pq-vault"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 description = "Post-quantum privacy gateway for Redis-protocol data stores"
 publish = false
 
@@ -12,10 +12,16 @@ publish = false
 synthetic = []
 
 [dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 anyhow = "1.0.105"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 bytes = "1.12.2"
 dotenvy = "0.15.7"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
+hkdf = "0.13.0"
+ml-kem = { version = "0.3.8", features = ["zeroize", "getrandom"] }
+redb = "5"
 redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes", "codec"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -32,8 +38,21 @@ zeroize = "1.9.2"
 [dev-dependencies]
 criterion = "0.7.0"
 redis = { version = "1.8.4", features = ["tokio-comp"] }
+tempfile = "3.27.0"
 
 [[bench]]
 name = "detect"
 harness = false
 required-features = ["synthetic"]
+
+[[bench]]
+name = "crypto"
+harness = false
+
+# Argon2 is deliberately expensive (64 MiB, 3 passes). Unoptimized, `keygen` and proxy
+# startup in debug builds would take many seconds, so optimize it even in dev builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

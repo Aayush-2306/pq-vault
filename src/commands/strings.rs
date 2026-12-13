@@ -1,21 +1,29 @@
 //! String commands: SET GET DEL EXISTS TTL EXPIRE.
 //!
 //! Every command is validated, then forwarded. SET's value first goes through
-//! [`scan::protect`](super::scan::protect) (key = `args[0]`, value = `args[1]`).
-//! Phase 3 adds encryption there and role-based decryption to GET.
+//! [`scan::protect`](super::scan::protect) (key = `args[0]`, value = `args[1]`). GET's reply
+//! goes through [`scan::reveal`](super::scan::reveal) for the session's role.
 
 use redis_protocol::resp2::types::BytesFrame;
 
-use super::{Command, Shared, forward, parse_int, scan};
+use super::scan::{self, Slot};
+use super::{Command, Shared, forward, parse_int};
+use crate::config::Role;
 use crate::error::ReplyError;
 
-pub async fn handle(cmd: &Command, shared: &Shared) -> Result<BytesFrame, ReplyError> {
+pub async fn handle(cmd: &Command, role: Role, shared: &Shared) -> Result<BytesFrame, ReplyError> {
     validate(cmd)?;
-    if cmd.name == "SET" {
-        let protected = scan::protect(cmd, 0, 1, shared).await?;
-        return forward(&protected, &shared.upstream).await;
+    match cmd.name.as_str() {
+        "SET" => {
+            let protected = scan::protect(cmd, Slot::String, shared).await?;
+            forward(&protected, &shared.upstream).await
+        }
+        "GET" => {
+            let reply = forward(cmd, &shared.upstream).await?;
+            scan::reveal(cmd, Slot::String, role, reply, shared).await
+        }
+        _ => forward(cmd, &shared.upstream).await,
     }
-    forward(cmd, &shared.upstream).await
 }
 
 fn validate(cmd: &Command) -> Result<(), ReplyError> {

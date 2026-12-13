@@ -3,21 +3,30 @@
 //! blobasaur treats the hash key as a namespace and takes one field per call, so
 //! `HSET key field value` has exactly three arguments.
 //!
-//! HSET's value goes through [`scan::protect`](super::scan::protect). Policy rules match
-//! the hash key (the namespace, `args[0]`); the field name is not scanned.
+//! HSET's value goes through [`scan::protect`](super::scan::protect), HGET's reply through
+//! [`scan::reveal`](super::scan::reveal). Policy rules match the hash key (the namespace,
+//! `args[0]`); the field name is not scanned.
 
 use redis_protocol::resp2::types::BytesFrame;
 
-use super::{Command, Shared, forward, scan};
+use super::scan::{self, Slot};
+use super::{Command, Shared, forward};
+use crate::config::Role;
 use crate::error::ReplyError;
 
-pub async fn handle(cmd: &Command, shared: &Shared) -> Result<BytesFrame, ReplyError> {
+pub async fn handle(cmd: &Command, role: Role, shared: &Shared) -> Result<BytesFrame, ReplyError> {
     validate(cmd)?;
-    if cmd.name == "HSET" {
-        let protected = scan::protect(cmd, 0, 2, shared).await?;
-        return forward(&protected, &shared.upstream).await;
+    match cmd.name.as_str() {
+        "HSET" => {
+            let protected = scan::protect(cmd, Slot::HashField, shared).await?;
+            forward(&protected, &shared.upstream).await
+        }
+        "HGET" => {
+            let reply = forward(cmd, &shared.upstream).await?;
+            scan::reveal(cmd, Slot::HashField, role, reply, shared).await
+        }
+        _ => forward(cmd, &shared.upstream).await,
     }
-    forward(cmd, &shared.upstream).await
 }
 
 fn validate(cmd: &Command) -> Result<(), ReplyError> {

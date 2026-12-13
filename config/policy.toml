@@ -4,24 +4,26 @@
 #   allow   store the value unchanged
 #   redact  replace detected PII with typed placeholders (<IN_AADHAAR>, <IN_PAN>, <CARD>,
 #           <PHONE_IN>, <EMAIL>) before the value reaches the store
-#   encrypt (Phase 3) the proxy refuses to start if any rule uses it before then
+#   encrypt store every value (PII or not) encrypted under its subject's own data key.
+#           On read, admins get the value and analysts a masked copy. Needs subject_from
+#           and the [crypto] section of pqv.toml. default_action can't be encrypt.
 #
 # The longest matching prefix wins; keys matching no rule get default_action.
 # For HSET, rules match the hash key (blobasaur's namespace), not the field. blobasaur
 # namespaces may only contain A-Z a-z 0-9 _, so hash keys need their own rule (user_ below).
-# subject_from extracts the data subject's id from the key ({id} marks it); it is
-# validated now and used for crypto-shredding from Phase 3.
+# subject_from extracts the data subject's id from the key ({id} marks it): user:{id}: on
+# user:42:email gives 42. All of one subject's values share one data key.
 
 default_action = "allow"
 
 [[rules]]
 prefix = "user:"
-action = "redact"
+action = "encrypt"
 subject_from = "user:{id}:"
 
 [[rules]]
 prefix = "user_"
-action = "redact"
+action = "encrypt"
 subject_from = "user_{id}"
 
 [[rules]]

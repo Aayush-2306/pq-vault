@@ -7,6 +7,7 @@ use pq_vault::crypto::{Keystore, MasterKey};
 use pq_vault::detect::Detector;
 use pq_vault::policy::Policy;
 use pq_vault::server;
+use pq_vault::tls;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -16,7 +17,8 @@ use zeroize::Zeroizing;
 const DEFAULT_CONFIG: &str = "config/pqv.toml";
 const PASSPHRASE_ENV: &str = "PQV_MASTER_PASSPHRASE";
 const USAGE: &str = "usage: pq-vault [--config <path>]        start the proxy (default config: config/pqv.toml)
-       pq-vault keygen --out <path>      create a master key file (passphrase from PQV_MASTER_PASSPHRASE)";
+       pq-vault keygen --out <path>      create a master key file (passphrase from PQV_MASTER_PASSPHRASE)
+       pq-vault gen-cert --out-dir <dir> create a self-signed development TLS certificate and key";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
 
     match parse_args()? {
         Cli::Keygen { out } => keygen(&out),
+        Cli::GenCert { out_dir } => gen_cert(&out_dir),
         Cli::Serve { config } => serve(&config).await,
     }
 }
@@ -110,6 +113,19 @@ fn keygen(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Create a self-signed development certificate and key. Never overwrites.
+fn gen_cert(out_dir: &Path) -> anyhow::Result<()> {
+    let written = tls::write_dev_cert(out_dir)
+        .with_context(|| format!("creating a TLS certificate in {}", out_dir.display()))?;
+    info!(
+        cert = %written.cert_file.display(),
+        key = %written.key_file.display(),
+        hosts = ?tls::DEV_CERT_HOSTS,
+        "self-signed development certificate created; the key file is not encrypted"
+    );
+    Ok(())
+}
+
 /// The master key passphrase, from the environment (or `.env`). Never logged.
 fn passphrase_from_env() -> anyhow::Result<Zeroizing<String>> {
     match std::env::var(PASSPHRASE_ENV) {
@@ -121,6 +137,7 @@ fn passphrase_from_env() -> anyhow::Result<Zeroizing<String>> {
 enum Cli {
     Serve { config: PathBuf },
     Keygen { out: PathBuf },
+    GenCert { out_dir: PathBuf },
 }
 
 fn parse_args() -> anyhow::Result<Cli> {
@@ -135,6 +152,9 @@ fn parse_args() -> anyhow::Result<Cli> {
         }),
         ["keygen", "--out", path] => Ok(Cli::Keygen {
             out: PathBuf::from(path),
+        }),
+        ["gen-cert", "--out-dir", dir] => Ok(Cli::GenCert {
+            out_dir: PathBuf::from(dir),
         }),
         _ => bail!("{USAGE}"),
     }

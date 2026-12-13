@@ -14,4 +14,5 @@ pub mod mask;
 pub mod policy;
 pub mod server;
 pub mod session;
+pub mod tls;
 pub mod upstream;

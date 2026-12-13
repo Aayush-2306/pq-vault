@@ -45,6 +45,10 @@ name = "detect"
 harness = false
 required-features = ["synthetic"]
 
+[[bench]]
+name = "crypto"
+harness = false
+
 # Argon2 is deliberately expensive (64 MiB, 3 passes). Unoptimized, `keygen` and proxy
 # startup in debug builds would take many seconds, so optimize it even in dev builds.
 [profile.dev.package.argon2]

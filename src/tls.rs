@@ -122,12 +122,17 @@ pub fn load_server_config(
     server_config(&cert_pem, &key_pem, require_post_quantum)
 }
 
-/// A self-signed certificate for `hosts` (DNS names or IP addresses). Returns the
-/// certificate PEM and the private key PEM.
+/// A self-signed certificate for `hosts` (DNS names or IP addresses), with an ECDSA P-256
+/// key. Returns the certificate PEM and the private key PEM.
+///
+/// P-256 rather than rcgen's default P-384: it's the usual choice for TLS certificates,
+/// and its signatures are several times cheaper to make and check, which shows up
+/// directly in handshake time (see `bench/results/phase4-tls.md`).
 pub fn self_signed(hosts: &[&str]) -> Result<(String, Zeroizing<String>), TlsError> {
     let names: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
-    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(names)?;
-    Ok((cert.pem(), Zeroizing::new(signing_key.serialize_pem())))
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let cert = rcgen::CertificateParams::new(names)?.self_signed(&key)?;
+    Ok((cert.pem(), Zeroizing::new(key.serialize_pem())))
 }
 
 /// Paths of the files `write_dev_cert` created.
@@ -201,6 +206,18 @@ mod tests {
         for require in [false, true] {
             server_config(cert.as_bytes(), key.as_bytes(), require).unwrap();
         }
+    }
+
+    #[test]
+    fn the_development_key_is_ecdsa_p256() {
+        let (_, key) = dev_pems();
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let signing = aws_lc_rs::default_provider()
+            .key_provider
+            .load_private_key(key)
+            .unwrap();
+        let p256 = rustls::SignatureScheme::ECDSA_NISTP256_SHA256;
+        assert!(signing.choose_scheme(&[p256]).is_some());
     }
 
     #[test]

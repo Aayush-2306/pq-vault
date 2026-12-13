@@ -22,10 +22,11 @@ Passwords from the config are wiped (`Zeroizing`), and so are the proxy's own co
 The password a client sends in `AUTH` arrives inside the codec's read buffer as `Bytes`, which
 the proxy cannot reliably wipe.
 
-### Plain TCP until Phase 4
+### Plain TCP without `[tls]`
 
-Until TLS arrives in Phase 4, AUTH passwords and values cross the network in clear text.
-Bind the proxy to loopback (the default, `127.0.0.1:6390`).
+Without a `[tls]` section, AUTH passwords and values cross the network in clear text. The
+proxy refuses to start on a non-loopback `listen` address without TLS, unless
+`allow_plaintext_non_loopback = true` is set. TLS arrived in Phase 4 (see below).
 
 ## Detection limits (Phase 2)
 
@@ -116,7 +117,7 @@ for the costs.
   builds from the decrypted value on each read (detect + redact, or `<BINARY>` if it isn't
   UTF-8). Because masking happens on read, a better detector also protects values that
   were written earlier.
-- **Erasure.** Deleting a subject's DEK (`PQV.FORGET`, Phase 4) makes every value of that
+- **Erasure.** Deleting a subject's DEK (`PQV.FORGET`, see Phase 4) makes every value of that
   subject read as `nil` for both roles. A new key for the same subject doesn't bring old
   values back, because their key id no longer matches.
 
@@ -200,3 +201,107 @@ and passphrase:
   - A subject's first write commits to redb with an fsync, about 0.7 ms.
   - A DEK cache miss costs about 11 µs, on the blocking pool.
   - Loading the master key at startup takes about 0.1 s.
+
+## Transport and erasure (Phase 4)
+
+### Client connections: TLS
+
+With a `[tls]` section in pqv.toml, the listener accepts only TLS 1.3 connections. There
+is no plaintext fallback: a plain client is disconnected without a reply. rustls with the
+aws-lc-rs provider does the TLS. `docs/tls.md` explains how to connect.
+
+- **What it protects:** AUTH passwords, keys, values and `PQV.FORGET` subject ids on the
+  network between client and proxy, against reading and tampering. Clients that verify
+  the certificate (`--cacert`) also know they're talking to the proxy.
+- **Post-quantum key exchange.** X25519MLKEM768 combines classical X25519 with ML-KEM-768.
+  A recorded session stays secret unless *both* are broken, so traffic captured today
+  can't be decrypted later by a quantum computer ("harvest now, decrypt later").
+  - **Preferred by default.** rustls ranks post-quantum groups first, so every client that
+    supports X25519MLKEM768 gets it.
+  - **Classical fallback.** A client without it falls back to a classical group: P-384 if
+    the client lists it (after one HelloRetryRequest), otherwise X25519 or P-256. Such a
+    session is **not** protected against a future quantum computer.
+  - **Requiring it.** `require_post_quantum = true` offers X25519MLKEM768 only, so classical
+    clients fail the handshake (`NoKxGroupsInCommon` in the log).
+  - **Proof.** Every connection logs its group: `TLS established kx=X25519MLKEM768`.
+  - **Which clients get it.** Clients need OpenSSL 3.5 or later (or rustls). `redis:8`'s
+    redis-cli (OpenSSL 3.5.10) negotiates X25519MLKEM768. `redis:7`'s (OpenSSL 3.0.22)
+    gets P-384, or is refused when post-quantum is required.
+- **Authentication is classical.** The certificate signature is ECDSA P-256. A future
+  quantum computer could forge it and impersonate the proxy to a client *at that time*.
+  It can't decrypt recorded sessions that used X25519MLKEM768. Post-quantum signatures
+  (ML-DSA certificates) are not widely supported by clients yet.
+- **No client certificates.** Clients authenticate with AUTH passwords, inside TLS.
+- **Development certificate.** `pq-vault gen-cert` writes a self-signed certificate and an
+  **unencrypted** private key to `keys/` (git-ignored).
+  - Protect the key file like `master.key`; anyone who has it can impersonate the proxy.
+  - Clients must be given the certificate (`--cacert`). If they skip verification
+    (`--insecure`), anyone on the network path can impersonate the proxy and read their
+    traffic.
+  - In production, use a certificate from your own CA.
+  - The certificate and key are read at startup; replacing them needs a restart.
+- **The plaintext guard.** Without `[tls]`, a non-loopback `listen` address is a startup
+  error. It is allowed only with `allow_plaintext_non_loopback = true`, which is for a
+  trusted network.
+
+### Connection limits
+
+- A client gets 10 seconds to finish the TLS handshake, then it is disconnected. Each
+  connection's handshake runs in its own task, so a slow client can't block others from
+  being accepted.
+- **There is no limit on concurrent connections**, before or after authentication.
+  - A client that opens many connections and never finishes the handshake holds a task
+    and a socket for up to 10 seconds each.
+  - A client that completes the handshake can then hold the connection open
+    indefinitely without authenticating; there is no idle timeout.
+  - The operating system's socket and file-handle limits are the only bound.
+  - A `max_clients` limit and an idle timeout are future work.
+
+### The proxy-to-blobasaur link
+
+The proxy talks to blobasaur over **plain RESP on TCP, without authentication**. The design
+assumes the link is on loopback, or on a private network that only the proxy can reach.
+
+- **The port.** `docker-compose.yml` publishes blobasaur's port on `127.0.0.1` only, so
+  other machines can't reach it. Containers on the same host still can, through
+  `host.docker.internal`.
+- **Seeing the link.** Anyone who can read traffic on the link sees:
+  - every key name;
+  - values under `allow` rules as written, and under `redact` rules after redaction;
+  - envelopes (`encrypt` rules), which reveal only their length.
+- **Reaching blobasaur directly** bypasses the proxy completely. Such a client can:
+  - read and write without AUTH, roles or policy;
+  - store plaintext under keys that should be encrypted (analysts still get it masked,
+    because reads mask non-envelope values under protected rules);
+  - delete values, or put back old envelopes (rollback, see Phase 3);
+  - make reads fail the integrity check.
+
+  It can't decrypt envelopes, and it can't fake one for a key it doesn't hold the DEK for.
+- **TLS to blobasaur is future work.** blobasaur has no TLS listener.
+
+### `PQV.FORGET`
+
+`PQV.FORGET <subject_id>` deletes the subject's DEK from the keystore, using the same path
+and shred lock as the Phase 3 keystore tests. Every envelope of that subject then reads
+as `nil` for every role.
+
+- **Admin-only.** Analysts get `NOPERM`.
+- **Logging.** The log records that an erasure happened, whether a key existed, and (in
+  the session span) which user ran it, never the subject id. There is no tamper-evident
+  audit log yet (Phase 6).
+- **Idempotent:** `:1` if a key existed, `:0` otherwise. `:0` doesn't prove that the
+  subject never had data: values written under `redact` or `allow` rules were never
+  encrypted and aren't affected by FORGET at all.
+- **Handled by the proxy**, never forwarded to blobasaur.
+- **It erases readability, not data.** The envelopes, their key names and their sizes stay
+  in blobasaur. FORGET doesn't know which keys belong to the subject, because blobasaur
+  can't list them by subject. Delete them with `DEL`/`HDEL` if they should go as well.
+- **A write racing a FORGET.** If a write fetched the subject's DEK just before a FORGET,
+  it can still store an envelope under the deleted key just after it. That value then
+  reads as `nil`: it is lost, never revealed. A write that starts after the FORGET gets a
+  new key.
+- **The limits from Phase 3 still apply.** redb is copy-on-write, and backups keep deleted
+  DEKs, so erasure holds only against someone without the master key and passphrase. Full
+  shredding needs master-key rotation.
+- **The subject id travels with the command.** Over plain TCP it is visible on the
+  network; use TLS.

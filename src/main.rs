@@ -68,7 +68,7 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         }
     });
 
-    server::run(listener, config, policy, detector, shutdown).await;
+    server::run(listener, config, policy, detector, None, shutdown).await;
     info!("stopped");
     Ok(())
 }

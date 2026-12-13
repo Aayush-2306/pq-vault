@@ -74,6 +74,15 @@ pub enum ReplyError {
     #[error("ERR upstream unavailable")]
     UpstreamUnavailable,
 
+    /// Values starting with the envelope magic are reserved for the proxy, so a stored
+    /// plaintext value can never be mistaken for an encrypted one.
+    #[error("ERR value uses a reserved prefix")]
+    ReservedPrefix,
+
+    /// The key falls under an `encrypt` rule but its `subject_from` pattern finds no id.
+    #[error("ERR key does not identify a subject")]
+    NoSubject,
+
     /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
     #[error("ERR internal error")]
     Internal,

@@ -74,6 +74,7 @@ pub async fn start_proxy_with(config: Config, policy: Policy) -> SocketAddr {
         config,
         policy,
         detector,
+        None,
         CancellationToken::new(),
     ));
     addr

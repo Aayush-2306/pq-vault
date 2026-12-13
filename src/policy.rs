@@ -4,9 +4,8 @@
 //! The longest matching prefix wins. Keys are compared as bytes, because Redis keys don't
 //! have to be UTF-8.
 //!
-//! The file may say `encrypt`, but encryption arrives in Phase 3, so loading such a policy
-//! fails with a clear error. The runtime [`Action`] type has no `Encrypt` variant at all, so
-//! the proxy can never silently fall back to another action.
+//! The file may say `encrypt`, but until the encrypted read path is wired up, loading such a
+//! policy fails with a clear error. It never falls back to another action.
 
 use std::path::Path;
 
@@ -21,6 +20,8 @@ pub enum Action {
     Allow,
     /// Replace detected PII with typed placeholders.
     Redact,
+    /// Store an encrypted envelope under the subject's own data key.
+    Encrypt,
 }
 
 /// Actions as written in the file, including ones not implemented yet.
@@ -176,6 +177,34 @@ impl Policy {
 
     pub fn action_for(&self, key: &[u8]) -> Action {
         self.rule_for(key).map_or(self.default_action, |r| r.action)
+    }
+
+    /// The data subject's id in `key`, from the longest matching rule's `subject_from`.
+    /// `None` if no rule matches, the rule has no `subject_from`, or the key doesn't fit it.
+    pub fn subject_for<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        self.rule_for(key)?.subject.as_ref()?.subject_id(key)
+    }
+
+    /// Build a policy directly, skipping the file-level checks. Unit tests use it for
+    /// actions the file format doesn't accept yet.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        default_action: Action,
+        rules: &[(&str, Action, Option<&str>)],
+    ) -> Policy {
+        let mut rules: Vec<Rule> = rules
+            .iter()
+            .map(|&(prefix, action, subject)| Rule {
+                prefix: prefix.to_string(),
+                action,
+                subject: subject.map(|p| SubjectPattern::parse(prefix, p).unwrap()),
+            })
+            .collect();
+        rules.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
+        Policy {
+            default_action,
+            rules,
+        }
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -353,6 +382,23 @@ mod tests {
         assert_eq!(subject.subject_id(b"user_42"), Some(&b"42"[..]));
         assert_eq!(subject.subject_id(b"user_abc_9"), Some(&b"abc_9"[..]));
         assert_eq!(subject.subject_id(b"user_"), None); // empty id
+    }
+
+    #[test]
+    fn subject_for_uses_the_longest_matching_rule() {
+        let p = policy(SAMPLE);
+        assert_eq!(p.subject_for(b"user:42:note"), Some(&b"42"[..]));
+        assert_eq!(
+            p.subject_for(b"user:public:banner"),
+            None,
+            "rule has no subject_from"
+        );
+        assert_eq!(
+            p.subject_for(b"user:42"),
+            None,
+            "key doesn't fit user:{{id}}:"
+        );
+        assert_eq!(p.subject_for(b"session:1"), None, "no rule");
     }
 
     #[test]

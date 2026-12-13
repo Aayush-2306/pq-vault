@@ -24,6 +24,7 @@ use redis_protocol::resp2::types::BytesFrame;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthedUser, Authenticator};
+use crate::crypto::Keystore;
 use crate::detect::Detector;
 use crate::error::ReplyError;
 use crate::policy::Policy;
@@ -36,6 +37,8 @@ pub struct Shared {
     pub policy: Policy,
     /// In an `Arc` so a large value can be scanned on the blocking pool.
     pub detector: Arc<Detector>,
+    /// Present when the policy has an `encrypt` rule.
+    pub keystore: Option<Arc<Keystore>>,
     pub stats: scan::Stats,
 }
 
@@ -270,6 +273,17 @@ pub(crate) mod test_support {
         shared_with(Policy::from_toml_str(toml).unwrap())
     }
 
+    /// Like [`shared`], with `policy` and a keystore in a temporary directory (kept alive
+    /// by the returned `TempDir`) under a new random master key.
+    pub fn shared_with_keystore(policy: Policy) -> (tempfile::TempDir, Shared) {
+        let dir = tempfile::tempdir().unwrap();
+        let master = crate::crypto::MasterKey::generate().unwrap();
+        let keystore = Keystore::open(&dir.path().join("ks.redb"), master, 100).unwrap();
+        let mut shared = shared_with(policy);
+        shared.keystore = Some(Arc::new(keystore));
+        (dir, shared)
+    }
+
     fn shared_with(policy: Policy) -> Shared {
         let cfg = config();
         Shared {
@@ -277,6 +291,7 @@ pub(crate) mod test_support {
             upstream: Upstream::new(&cfg.upstream),
             policy,
             detector: Arc::new(Detector::new().unwrap()),
+            keystore: None,
             stats: scan::Stats::default(),
         }
     }

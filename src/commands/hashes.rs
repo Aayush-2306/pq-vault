@@ -8,13 +8,14 @@
 
 use redis_protocol::resp2::types::BytesFrame;
 
-use super::{Command, Shared, forward, scan};
+use super::scan::{self, Slot};
+use super::{Command, Shared, forward};
 use crate::error::ReplyError;
 
 pub async fn handle(cmd: &Command, shared: &Shared) -> Result<BytesFrame, ReplyError> {
     validate(cmd)?;
     if cmd.name == "HSET" {
-        let protected = scan::protect(cmd, 0, 2, shared).await?;
+        let protected = scan::protect(cmd, Slot::HashField, shared).await?;
         return forward(&protected, &shared.upstream).await;
     }
     forward(cmd, &shared.upstream).await

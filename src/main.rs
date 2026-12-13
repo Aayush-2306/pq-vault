@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use pq_vault::config::Config;
-use pq_vault::crypto::MasterKey;
+use pq_vault::crypto::{Keystore, MasterKey};
 use pq_vault::detect::Detector;
 use pq_vault::policy::Policy;
 use pq_vault::server;
@@ -44,6 +45,7 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
     let policy = Policy::load(&config.policy_file)
         .with_context(|| format!("loading {}", config.policy_file.display()))?;
     let detector = Detector::new().context("compiling PII detector patterns")?;
+    let keystore = open_keystore(&config, &policy).await?;
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -53,6 +55,7 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         pool_size = config.upstream.pool_size,
         users = config.users.len(),
         policy_rules = policy.rules().len(),
+        encryption = keystore.is_some(),
         "PQ-Vault listening"
     );
 
@@ -68,9 +71,34 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         }
     });
 
-    server::run(listener, config, policy, detector, None, shutdown).await;
+    server::run(listener, config, policy, detector, keystore, shutdown).await;
     info!("stopped");
     Ok(())
+}
+
+/// Load the master key and open the keystore if pqv.toml has a `[crypto]` section.
+///
+/// The keys are loaded whenever the section is there, even if no rule encrypts now, so
+/// values encrypted under an earlier policy stay readable.
+async fn open_keystore(config: &Config, policy: &Policy) -> anyhow::Result<Option<Arc<Keystore>>> {
+    let Some(crypto) = config.crypto.clone() else {
+        if policy.encrypts() {
+            bail!("the policy has encrypt rules, so pqv.toml needs a [crypto] section");
+        }
+        return Ok(None);
+    };
+    let passphrase = passphrase_from_env()?;
+    // Argon2id (64 MiB, a few hundred ms) and redb file access: off the runtime threads.
+    let keystore = tokio::task::spawn_blocking(move || -> anyhow::Result<Keystore> {
+        let master = MasterKey::load(&crypto.master_key_file, &passphrase)
+            .with_context(|| format!("loading {}", crypto.master_key_file.display()))?;
+        Keystore::open(&crypto.keystore_file, master, crypto.dek_cache_entries)
+            .with_context(|| format!("opening keystore {}", crypto.keystore_file.display()))
+    })
+    .await
+    .context("loading the encryption keys")??;
+    info!("master key loaded, keystore open");
+    Ok(Some(Arc::new(keystore)))
 }
 
 /// Create the master key file. Never overwrites an existing one.

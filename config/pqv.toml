@@ -13,6 +13,12 @@ pool_size = 64                     # max connections to blobasaur; above redis-b
 connect_timeout_ms = 1000
 request_timeout_ms = 2000
 
+[crypto]
+# Needed when policy.toml has an encrypt rule. The passphrase comes from PQV_MASTER_PASSPHRASE.
+master_key_file = "../keys/master.key"      # create once: cargo run -- keygen --out keys/master.key
+keystore_file = "../data/keystore.redb"     # wrapped per-subject data keys; created if missing
+dek_cache_entries = 10000                   # unwrapped data keys kept in memory (0 = no cache)
+
 [[users]]
 name = "admin"
 role = "admin"

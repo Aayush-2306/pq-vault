@@ -565,15 +565,23 @@ mod tests {
     // ---- encrypt rule ----
 
     fn encrypt_policy() -> crate::policy::Policy {
-        use crate::policy::Policy;
-        Policy::for_tests(
-            Action::Allow,
-            &[
-                ("user:", Action::Encrypt, Some("user:{id}:")),
-                ("user_", Action::Encrypt, Some("user_{id}")),
-                ("notes:", Action::Redact, None),
-            ],
+        crate::policy::Policy::from_toml_str(
+            r#"
+            default_action = "allow"
+            [[rules]]
+            prefix = "user:"
+            action = "encrypt"
+            subject_from = "user:{id}:"
+            [[rules]]
+            prefix = "user_"
+            action = "encrypt"
+            subject_from = "user_{id}"
+            [[rules]]
+            prefix = "notes:"
+            action = "redact"
+        "#,
         )
+        .unwrap()
     }
 
     /// Open an envelope the way a read would: the subject's DEK from the keystore.

@@ -139,9 +139,11 @@ pub enum PolicyError {
     #[error("invalid policy file: {0}")]
     Parse(#[from] toml::de::Error),
 
-    /// `place` says where: `rule for prefix "user:" uses action` or `default_action is`.
-    #[error("policy {place} \"encrypt\": encrypt arrives in Phase 3")]
-    EncryptNotYetSupported { place: String },
+    #[error("policy rule for prefix \"{0}\" uses \"encrypt\" but has no subject_from")]
+    EncryptNeedsSubject(String),
+
+    #[error("policy default_action cannot be \"encrypt\" (a default has no subject_from)")]
+    EncryptDefault,
 
     #[error("policy has more than one rule for prefix \"{0}\"")]
     DuplicatePrefix(String),

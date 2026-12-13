@@ -8,6 +8,7 @@
 //! Key material is wiped from memory when dropped (`zeroize`).
 
 pub mod aead;
+pub mod envelope;
 pub mod kem;
 pub mod masterkey;
 pub mod rand;
@@ -121,6 +122,13 @@ pub enum CryptoError {
 
     #[error("subject id is too long")]
     SubjectTooLong,
+
+    /// Wrong magic, truncated, or a length field pointing past the end.
+    #[error("stored envelope is malformed")]
+    MalformedEnvelope,
+
+    #[error("value is too long to encrypt")]
+    ValueTooLong,
 }
 
 #[cfg(test)]

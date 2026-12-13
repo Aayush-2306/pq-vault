@@ -10,6 +10,7 @@
 pub mod aead;
 pub mod envelope;
 pub mod kem;
+pub mod keystore;
 pub mod masterkey;
 pub mod rand;
 
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 
 use zeroize::Zeroizing;
 
+pub use keystore::{Keystore, SubjectKey};
 pub use masterkey::MasterKey;
 
 /// A subject's 32-byte data key (DEK), wiped from memory when dropped.
@@ -129,6 +131,10 @@ pub enum CryptoError {
 
     #[error("value is too long to encrypt")]
     ValueTooLong,
+
+    /// A redb error (I/O, locking, a damaged file), as text.
+    #[error("keystore: {0}")]
+    Keystore(String),
 }
 
 #[cfg(test)]

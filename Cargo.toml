@@ -21,6 +21,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 getrandom = "0.4"
 hkdf = "0.13.0"
 ml-kem = { version = "0.3.8", features = ["zeroize", "getrandom"] }
+redb = "5"
 redis-protocol = { version = "6.0.0", default-features = false, features = ["std", "resp2", "resp3", "bytes", "codec"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }

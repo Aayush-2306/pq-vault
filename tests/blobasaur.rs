@@ -37,7 +37,11 @@ async fn connect() -> MultiplexedConnection {
 
 async fn connect_with(policy: Policy) -> MultiplexedConnection {
     let proxy = start_proxy_with(config(upstream(), 1024 * 1024), policy).await;
-    redis::Client::open(format!("redis://admin:{ADMIN_PASSWORD}@{proxy}/"))
+    login(proxy, "admin", ADMIN_PASSWORD).await
+}
+
+async fn login(proxy: SocketAddr, user: &str, password: &str) -> MultiplexedConnection {
+    redis::Client::open(format!("redis://{user}:{password}@{proxy}/"))
         .unwrap()
         .get_multiplexed_async_connection()
         .await
@@ -172,4 +176,59 @@ async fn redacted_values_are_what_blobasaur_stores() {
 
     let _: i64 = q(&mut con, redis::cmd("DEL").arg(&key)).await;
     let _: i64 = q(&mut con, redis::cmd("HDEL").arg(&ns).arg("note")).await;
+}
+
+#[tokio::test]
+#[ignore = "needs blobasaur: docker compose up -d"]
+async fn encrypted_values_are_unreadable_in_blobasaur_and_readable_by_role() {
+    let policy = Policy::from_toml_str(
+        r#"
+        default_action = "allow"
+        [[rules]]
+        prefix = "pqv-test:"
+        action = "encrypt"
+        subject_from = "pqv-test:{id}:"
+        [[rules]]
+        prefix = "pqv_test_"
+        action = "encrypt"
+        subject_from = "pqv_test_{id}"
+        "#,
+    )
+    .unwrap();
+    let (_dir, keystore) = temp_keystore();
+    let proxy = start_proxy_full(config(upstream(), 1024 * 1024), policy, Some(keystore)).await;
+    let mut admin = login(proxy, "admin", ADMIN_PASSWORD).await;
+    let mut analyst = login(proxy, "analyst", ANALYST_PASSWORD).await;
+    let mut direct = connect_direct().await;
+    // Synthetic: a made-up number and the reserved example.com domain.
+    let value = "hello, call 98765 43210 or mail test.user@example.com";
+    let masked = "hello, call <PHONE_IN> or mail <EMAIL>";
+
+    // The key is pqv-test:<nanos>:enc, so the subject id is the run's timestamp.
+    let key = unique("enc");
+    let _: () = q(&mut admin, redis::cmd("SET").arg(&key).arg(value)).await;
+    let stored: Vec<u8> = q(&mut direct, redis::cmd("GET").arg(&key)).await;
+    assert!(stored.starts_with(b"PQV1"));
+    for word in ["hello", "98765", "test.user"] {
+        let found = stored.windows(word.len()).any(|w| w == word.as_bytes());
+        assert!(!found, "blobasaur holds {word:?} in the clear");
+    }
+    let got: String = q(&mut admin, redis::cmd("GET").arg(&key)).await;
+    assert_eq!(got, value);
+    let got: String = q(&mut analyst, redis::cmd("GET").arg(&key)).await;
+    assert_eq!(got, masked);
+
+    let ns = unique("enc").replace([':', '-'], "_");
+    let _: i64 = q(
+        &mut admin,
+        redis::cmd("HSET").arg(&ns).arg("note").arg(value),
+    )
+    .await;
+    let stored: Vec<u8> = q(&mut direct, redis::cmd("HGET").arg(&ns).arg("note")).await;
+    assert!(stored.starts_with(b"PQV1"));
+    let got: String = q(&mut analyst, redis::cmd("HGET").arg(&ns).arg("note")).await;
+    assert_eq!(got, masked);
+
+    let _: i64 = q(&mut admin, redis::cmd("DEL").arg(&key)).await;
+    let _: i64 = q(&mut admin, redis::cmd("HDEL").arg(&ns).arg("note")).await;
 }

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use pq_vault::config::Config;
+use pq_vault::crypto::{Keystore, MasterKey};
 use pq_vault::detect::Detector;
 use pq_vault::policy::Policy;
 use pq_vault::server;
@@ -63,8 +64,18 @@ pub async fn start_proxy(config: Config) -> SocketAddr {
     start_proxy_with(config, Policy::allow_all()).await
 }
 
-/// Start the proxy with the given policy.
+/// Start the proxy with the given policy and no keystore.
 pub async fn start_proxy_with(config: Config, policy: Policy) -> SocketAddr {
+    start_proxy_full(config, policy, None).await
+}
+
+/// Start the proxy with the given policy and keystore. The test keeps its own handle on
+/// the keystore, e.g. to delete a subject's key.
+pub async fn start_proxy_full(
+    config: Config,
+    policy: Policy,
+    keystore: Option<Arc<Keystore>>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let detector = Detector::new().unwrap();
@@ -74,10 +85,19 @@ pub async fn start_proxy_with(config: Config, policy: Policy) -> SocketAddr {
         config,
         policy,
         detector,
-        None,
+        keystore,
         CancellationToken::new(),
     ));
     addr
+}
+
+/// A keystore in a temporary directory under a new random master key. Keep the `TempDir`
+/// alive for as long as the keystore is used.
+pub fn temp_keystore() -> (tempfile::TempDir, Arc<Keystore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let keystore = Keystore::open(&dir.path().join("keystore.redb"), master, 100).unwrap();
+    (dir, Arc::new(keystore))
 }
 
 /// An address where nothing is listening.
@@ -228,6 +248,16 @@ impl Client {
         let mut c = Client::connect(addr).await;
         assert_eq!(
             c.call(&["AUTH", "admin", ADMIN_PASSWORD]).await,
+            simple("OK")
+        );
+        c
+    }
+
+    /// Connect and log in as `analyst`.
+    pub async fn analyst(addr: SocketAddr) -> Client {
+        let mut c = Client::connect(addr).await;
+        assert_eq!(
+            c.call(&["AUTH", "analyst", ANALYST_PASSWORD]).await,
             simple("OK")
         );
         c

@@ -88,6 +88,14 @@ pub enum ReplyError {
     #[error("ERR stored value failed integrity check")]
     IntegrityCheck,
 
+    /// The session's role may not run this command. Holds the lowercase command name.
+    #[error("NOPERM this user has no permissions to run the '{0}' command")]
+    NoPerm(&'static str),
+
+    /// A command that needs the keystore, on a proxy started without `[crypto]`.
+    #[error("ERR encryption is not configured")]
+    EncryptionNotConfigured,
+
     /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
     #[error("ERR internal error")]
     Internal,

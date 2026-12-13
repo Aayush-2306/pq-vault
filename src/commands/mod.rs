@@ -11,10 +11,12 @@
 //!    exactly what it is passing on.
 //! 4. **Value safe?** For SET and HSET, the policy rule for the key decides whether the
 //!    value is forwarded as is, redacted or encrypted first ([`scan::protect`]).
-//! 5. **Reply safe?** For GET and HGET, envelopes are decrypted and verified, and the
+//! 5. **Allowed for this role?** `PQV.FORGET` is admin-only ([`pqv`]).
+//! 6. **Reply safe?** For GET and HGET, envelopes are decrypted and verified, and the
 //!    session's role decides between the plaintext and a masked copy ([`scan::reveal`]).
 
 mod hashes;
+mod pqv;
 pub mod scan;
 mod strings;
 
@@ -137,6 +139,9 @@ async fn handle(
             strings::handle(&cmd, role(state)?, shared).await?
         }
         "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, role(state)?, shared).await?,
+
+        // Handled locally against the keystore, never forwarded.
+        "PQV.FORGET" => pqv::forget(&cmd, role(state)?, shared).await?,
 
         _ => return Err(ReplyError::unsupported(&cmd.name)),
     };
@@ -472,6 +477,16 @@ mod tests {
     async fn unsupported_command_after_auth() {
         let text = error_text(run(&mut authed(), &["flushall"]).await);
         assert_eq!(text, "ERR command 'FLUSHALL' is not supported by PQ-Vault");
+    }
+
+    #[tokio::test]
+    async fn pqv_forget_is_handled_locally_whatever_its_case() {
+        // The test upstream is unreachable: a forwarded command would get
+        // "upstream unavailable". This proxy has no keystore, so FORGET answers itself.
+        let text = error_text(run(&mut authed(), &["pqv.forget", "42"]).await);
+        assert_eq!(text, "ERR encryption is not configured");
+        let text = error_text(run(&mut SessionState::default(), &["PQV.FORGET", "42"]).await);
+        assert_eq!(text, "NOAUTH Authentication required.");
     }
 
     #[tokio::test]

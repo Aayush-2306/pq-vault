@@ -82,6 +82,7 @@ pub async fn run(
         values_encrypted = shared.stats.values_encrypted(),
         erased_reads = shared.stats.erased_reads(),
         integrity_failures = shared.stats.integrity_failures(),
+        subjects_forgotten = shared.stats.subjects_forgotten(),
         "redaction totals"
     );
 }

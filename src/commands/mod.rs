@@ -196,11 +196,6 @@ fn client(cmd: &Command) -> Result<BytesFrame, ReplyError> {
     }
 }
 
-/// Send a validated command upstream and return its reply unchanged, including
-/// upstream error replies. Only transport failures become `upstream unavailable`.
-///
-/// Logs carry the command name (always an allowlisted one here), latency and error
-/// kind only: never arguments, keys or values.
 /// The session's role. Always present past the auth gate.
 fn role(state: &SessionState) -> Result<Role, ReplyError> {
     state
@@ -210,6 +205,11 @@ fn role(state: &SessionState) -> Result<Role, ReplyError> {
         .ok_or(ReplyError::NoAuth)
 }
 
+/// Send a validated command upstream and return its reply unchanged, including
+/// upstream error replies. Only transport failures become `upstream unavailable`.
+///
+/// Logs carry the command name (always an allowlisted one here), latency and error
+/// kind only: never arguments, keys or values.
 pub(crate) async fn forward(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
     let started = Instant::now();
     match upstream.request(cmd.to_frame()).await {

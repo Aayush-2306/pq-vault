@@ -80,6 +80,8 @@ pub async fn run(
         non_utf8_skipped = shared.stats.non_utf8_skipped(),
         blocking_scans = shared.stats.blocking_scans(),
         values_encrypted = shared.stats.values_encrypted(),
+        erased_reads = shared.stats.erased_reads(),
+        integrity_failures = shared.stats.integrity_failures(),
         "redaction totals"
     );
 }

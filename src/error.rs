@@ -83,6 +83,11 @@ pub enum ReplyError {
     #[error("ERR key does not identify a subject")]
     NoSubject,
 
+    /// A stored envelope is malformed or failed to decrypt (tampered, moved to another key,
+    /// or written under another master key). Nothing of the value is returned.
+    #[error("ERR stored value failed integrity check")]
+    IntegrityCheck,
+
     /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
     #[error("ERR internal error")]
     Internal,

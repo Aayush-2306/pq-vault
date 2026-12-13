@@ -10,7 +10,9 @@
 //! 3. **Arguments valid?** Checked by the handler before forwarding, so the proxy knows
 //!    exactly what it is passing on.
 //! 4. **Value safe?** For SET and HSET, the policy rule for the key decides whether the
-//!    value is forwarded as is or redacted first ([`scan`]).
+//!    value is forwarded as is, redacted or encrypted first ([`scan::protect`]).
+//! 5. **Reply safe?** For GET and HGET, envelopes are decrypted and verified, and the
+//!    session's role decides between the plaintext and a masked copy ([`scan::reveal`]).
 
 mod hashes;
 pub mod scan;
@@ -24,6 +26,7 @@ use redis_protocol::resp2::types::BytesFrame;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthedUser, Authenticator};
+use crate::config::Role;
 use crate::crypto::Keystore;
 use crate::detect::Detector;
 use crate::error::ReplyError;
@@ -131,9 +134,9 @@ async fn handle(
 
         // Validated, then forwarded to the upstream store.
         "SET" | "GET" | "DEL" | "EXISTS" | "TTL" | "EXPIRE" => {
-            strings::handle(&cmd, shared).await?
+            strings::handle(&cmd, role(state)?, shared).await?
         }
-        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, shared).await?,
+        "HSET" | "HGET" | "HDEL" => hashes::handle(&cmd, role(state)?, shared).await?,
 
         _ => return Err(ReplyError::unsupported(&cmd.name)),
     };
@@ -198,6 +201,15 @@ fn client(cmd: &Command) -> Result<BytesFrame, ReplyError> {
 ///
 /// Logs carry the command name (always an allowlisted one here), latency and error
 /// kind only: never arguments, keys or values.
+/// The session's role. Always present past the auth gate.
+fn role(state: &SessionState) -> Result<Role, ReplyError> {
+    state
+        .user
+        .as_ref()
+        .map(|u| u.role)
+        .ok_or(ReplyError::NoAuth)
+}
+
 pub(crate) async fn forward(cmd: &Command, upstream: &Upstream) -> Result<BytesFrame, ReplyError> {
     let started = Instant::now();
     match upstream.request(cmd.to_frame()).await {

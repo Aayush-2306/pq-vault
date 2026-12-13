@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 use crate::auth::PasswordDigest;
 use crate::error::ConfigError;
 
-/// A user's role decides what they may see. Phase 1 stores it; Phase 3 uses it for reads.
+/// A user's role decides what they may read: an admin gets decrypted values, an analyst a
+/// masked copy (see `commands::scan::reveal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

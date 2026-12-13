@@ -35,6 +35,13 @@ pub enum ConfigError {
 
     #[error("invalid config: {0}")]
     Invalid(String),
+
+    #[error(
+        "listen = {0} is not a loopback address, so passwords and values would cross the \
+         network in plain text. Add a [tls] section, or set \
+         allow_plaintext_non_loopback = true if the network is trusted"
+    )]
+    PlaintextNonLoopback(SocketAddr),
 }
 
 /// An error sent back to the Redis client. The `Display` text is the exact RESP error

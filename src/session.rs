@@ -1,28 +1,44 @@
 //! One client connection: read a frame, handle it, write the reply, repeat.
 //!
+//! With TLS configured, the TLS handshake comes first. It is bounded by
+//! [`HANDSHAKE_TIMEOUT`] and by shutdown, and its outcome is logged: the negotiated key
+//! exchange group (`kx=X25519MLKEM768` for the hybrid post-quantum exchange), TLS version
+//! and cipher suite. A client that fails the handshake (including a plain TCP client) is
+//! disconnected without a reply.
+//!
 //! Commands are handled strictly one at a time. If a client pipelines, the extra
 //! frames wait in the read buffer and their replies go out in the same order, so
 //! pipelining works without tracking in-flight requests.
 
+use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use redis_protocol::error::{RedisProtocolError, RedisProtocolErrorKind};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, info_span};
+use tracing::{Instrument, debug, info, info_span};
 
 use crate::codec::LimitedResp2;
 use crate::commands::{self, Command, Outcome, SessionState, Shared};
 use crate::error::ReplyError;
+use crate::tls;
+
+/// How long a client gets to finish the TLS handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serve one client until it disconnects, sends QUIT, breaks the protocol, or the
 /// proxy shuts down.
 pub async fn run(
     stream: TcpStream,
     peer: SocketAddr,
+    tls: Option<TlsAcceptor>,
     shared: Arc<Shared>,
     max_frame_bytes: usize,
     shutdown: CancellationToken,
@@ -31,7 +47,18 @@ pub async fn run(
     let span = info_span!("session", %peer, user = tracing::field::Empty);
     async move {
         debug!("connected");
-        match serve(stream, &shared, max_frame_bytes, &shutdown).await {
+        if let Err(e) = stream.set_nodelay(true) {
+            debug!(error = %e, "cannot set TCP_NODELAY; closing");
+            return;
+        }
+        let result = match tls {
+            None => serve(stream, &shared, max_frame_bytes, &shutdown).await,
+            Some(acceptor) => match handshake(&acceptor, stream, &shared, &shutdown).await {
+                Some(stream) => serve(stream, &shared, max_frame_bytes, &shutdown).await,
+                None => return,
+            },
+        };
+        match result {
             Ok(()) => debug!("disconnected"),
             Err(e) => debug!(error = %e, "disconnected with error"),
         }
@@ -40,13 +67,52 @@ pub async fn run(
     .await
 }
 
-async fn serve(
+/// Run the TLS handshake. `None` if it failed, timed out or the proxy is shutting down.
+async fn handshake(
+    acceptor: &TlsAcceptor,
     stream: TcpStream,
+    shared: &Shared,
+    shutdown: &CancellationToken,
+) -> Option<TlsStream<TcpStream>> {
+    let accepted = tokio::select! {
+        _ = shutdown.cancelled() => return None,
+        accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => accepted,
+    };
+    match accepted {
+        Ok(Ok(stream)) => {
+            let (_, conn) = stream.get_ref();
+            info!(
+                kx = %name_or_none(tls::negotiated_group(conn)),
+                version = %name_or_none(conn.protocol_version()),
+                suite = %name_or_none(conn.negotiated_cipher_suite().map(|s| s.suite())),
+                "TLS established"
+            );
+            Some(stream)
+        }
+        Ok(Err(e)) => {
+            shared.stats.count_tls_handshake_failure();
+            debug!(error = %e, "TLS handshake failed");
+            None
+        }
+        Err(_) => {
+            shared.stats.count_tls_handshake_failure();
+            debug!("TLS handshake timed out after {HANDSHAKE_TIMEOUT:?}");
+            None
+        }
+    }
+}
+
+/// rustls names (`X25519MLKEM768`, `TLSv1_3`) come from their `Debug` output.
+fn name_or_none(value: Option<impl Debug>) -> String {
+    value.map_or_else(|| "none".to_string(), |v| format!("{v:?}"))
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     shared: &Shared,
     max_frame_bytes: usize,
     shutdown: &CancellationToken,
 ) -> Result<(), RedisProtocolError> {
-    stream.set_nodelay(true)?;
     let mut framed = Framed::new(stream, LimitedResp2::new(max_frame_bytes));
     let mut state = SessionState::default();
 
@@ -104,7 +170,14 @@ mod tests {
             .await
             .unwrap();
         let (server_side, peer) = listener.accept().await.unwrap();
-        let handle = tokio::spawn(run(server_side, peer, Arc::new(shared()), 1024, shutdown));
+        let handle = tokio::spawn(run(
+            server_side,
+            peer,
+            None,
+            Arc::new(shared()),
+            1024,
+            shutdown,
+        ));
         (client, handle)
     }
 

@@ -19,6 +19,7 @@ use pq_vault::server;
 use redis_protocol::codec::Resp2;
 use redis_protocol::resp2::types::BytesFrame;
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
@@ -76,6 +77,16 @@ pub async fn start_proxy_full(
     policy: Policy,
     keystore: Option<Arc<Keystore>>,
 ) -> SocketAddr {
+    start_proxy_tls(config, policy, keystore, None).await
+}
+
+/// Like [`start_proxy_full`], with a TLS acceptor: every client must then use TLS.
+pub async fn start_proxy_tls(
+    config: Config,
+    policy: Policy,
+    keystore: Option<Arc<Keystore>>,
+    tls: Option<TlsAcceptor>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let detector = Detector::new().unwrap();
@@ -86,6 +97,7 @@ pub async fn start_proxy_full(
         policy,
         detector,
         keystore,
+        tls,
         CancellationToken::new(),
     ));
     addr

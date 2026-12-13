@@ -9,6 +9,7 @@ use pq_vault::policy::Policy;
 use pq_vault::server;
 use pq_vault::tls;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -49,6 +50,7 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("loading {}", config.policy_file.display()))?;
     let detector = Detector::new().context("compiling PII detector patterns")?;
     let keystore = open_keystore(&config, &policy).await?;
+    let tls = tls_acceptor(&config)?;
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -59,6 +61,8 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         users = config.users.len(),
         policy_rules = policy.rules().len(),
         encryption = keystore.is_some(),
+        tls = tls.is_some(),
+        require_post_quantum = config.tls.as_ref().is_some_and(|t| t.require_post_quantum),
         "PQ-Vault listening"
     );
 
@@ -74,7 +78,7 @@ async fn serve(path: &Path) -> anyhow::Result<()> {
         }
     });
 
-    server::run(listener, config, policy, detector, keystore, shutdown).await;
+    server::run(listener, config, policy, detector, keystore, tls, shutdown).await;
     info!("stopped");
     Ok(())
 }
@@ -102,6 +106,22 @@ async fn open_keystore(config: &Config, policy: &Policy) -> anyhow::Result<Optio
     .context("loading the encryption keys")??;
     info!("master key loaded, keystore open");
     Ok(Some(Arc::new(keystore)))
+}
+
+/// The TLS acceptor, if pqv.toml has a `[tls]` section.
+fn tls_acceptor(config: &Config) -> anyhow::Result<Option<TlsAcceptor>> {
+    let Some(t) = &config.tls else {
+        return Ok(None);
+    };
+    let server_config = tls::load_server_config(&t.cert_file, &t.key_file, t.require_post_quantum)
+        .with_context(|| {
+            format!(
+                "loading TLS certificate {} and key {}",
+                t.cert_file.display(),
+                t.key_file.display()
+            )
+        })?;
+    Ok(Some(TlsAcceptor::from(Arc::new(server_config))))
 }
 
 /// Create the master key file. Never overwrites an existing one.

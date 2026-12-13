@@ -71,6 +71,7 @@ pub struct Stats {
     erased_reads: AtomicU64,
     integrity_failures: AtomicU64,
     pub(super) subjects_forgotten: AtomicU64,
+    tls_handshake_failures: AtomicU64,
 }
 
 impl Stats {
@@ -103,6 +104,15 @@ impl Stats {
     /// Stored values that failed to parse or decrypt.
     pub fn integrity_failures(&self) -> u64 {
         self.integrity_failures.load(Ordering::Relaxed)
+    }
+
+    /// Client connections that failed or timed out in the TLS handshake.
+    pub fn tls_handshake_failures(&self) -> u64 {
+        self.tls_handshake_failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_tls_handshake_failure(&self) {
+        self.tls_handshake_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `PQV.FORGET` calls that deleted a subject's key.

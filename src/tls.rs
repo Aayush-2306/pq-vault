@@ -22,7 +22,7 @@ use std::sync::Arc;
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, version};
+use rustls::{CommonState, NamedGroup, ServerConfig, version};
 use zeroize::Zeroizing;
 
 /// File names `gen-cert` writes in its output directory.
@@ -98,6 +98,11 @@ pub fn server_config(
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(config)
+}
+
+/// The key exchange group a finished handshake agreed on, e.g. `X25519MLKEM768`.
+pub fn negotiated_group(conn: &CommonState) -> Option<NamedGroup> {
+    conn.negotiated_key_exchange_group().map(|g| g.name())
 }
 
 /// Read the certificate and key files and build the server config.

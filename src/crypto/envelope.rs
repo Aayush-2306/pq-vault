@@ -5,18 +5,19 @@
 //! | 0 | magic `PQV1` | 4 |
 //! | 4 | key_id (which DEK) | 16 |
 //! | 20 | nonce | 12 |
-//! | 32 | masked_len (u32 big-endian) | 4 |
-//! | 36 | masked copy | masked_len |
-//! | 36 + masked_len | AES-256-GCM ciphertext + tag | len(value) + 16 |
+//! | 32 | AES-256-GCM ciphertext + tag | len(value) + 16 |
 //!
-//! Fixed overhead: 52 bytes, plus the masked copy.
+//! Fixed overhead: 48 bytes (a 32-byte header and the 16-byte tag).
 //!
-//! The masked copy is stored readable, so an analyst read doesn't need the plaintext, but it
-//! is still authenticated. The AAD is:
+//! Nothing about the value is stored readable. An analyst's masked view is built on read,
+//! from the decrypted value, so text the detector doesn't recognise never reaches
+//! blobasaur in the clear, and deleting the DEK makes the whole value unreadable.
 //!
-//! `bytes[0 .. 36 + masked_len] ‖ kind ‖ u32(len key) ‖ key ‖ u32(len field) ‖ field`
+//! The AAD is:
 //!
-//! - The header (masked copy included) can't be changed without `open` failing.
+//! `header (32 bytes) ‖ kind ‖ u32(len key) ‖ key ‖ u32(len field) ‖ field`
+//!
+//! - The header can't be changed without `open` failing.
 //! - The Redis key binds the value to where it is stored: an envelope copied or moved to
 //!   another key fails to open. For a hash, the field is bound too.
 //! - `kind` separates a string value from a hash field, so `SET k` and `HSET k ""` (same
@@ -28,9 +29,9 @@
 use super::{CryptoError, Dek, KeyId, aead, rand};
 
 pub const MAGIC: &[u8; 4] = b"PQV1";
-const MASKED_LEN_AT: usize = MAGIC.len() + KeyId::LEN + aead::NONCE_LEN;
-const HEADER_LEN: usize = MASKED_LEN_AT + 4;
-/// Bytes an envelope adds besides the masked copy.
+const NONCE_AT: usize = MAGIC.len() + KeyId::LEN;
+const HEADER_LEN: usize = NONCE_AT + aead::NONCE_LEN;
+/// Bytes an envelope adds to the value.
 pub const OVERHEAD: usize = HEADER_LEN + aead::TAG_LEN;
 
 /// What kind of Redis value the envelope is stored as.
@@ -73,10 +74,8 @@ impl<'a> Context<'a> {
 pub struct Header<'a> {
     pub key_id: KeyId,
     nonce: [u8; aead::NONCE_LEN],
-    /// The masked copy. Only trust it after [`open`] has succeeded.
-    pub masked: &'a [u8],
-    /// `bytes[0 .. 36 + masked_len]`, the first part of the AAD.
-    authenticated: &'a [u8],
+    /// The 32 header bytes, the first part of the AAD.
+    header: &'a [u8],
     ciphertext: &'a [u8],
 }
 
@@ -90,18 +89,14 @@ pub fn is_envelope(value: &[u8]) -> bool {
 pub fn seal(
     dek: &Dek,
     key_id: KeyId,
-    masked: &[u8],
     value: &[u8],
     ctx: &Context<'_>,
 ) -> Result<Vec<u8>, CryptoError> {
-    let masked_len = u32::try_from(masked.len()).map_err(|_| CryptoError::ValueTooLong)?;
     let nonce: [u8; aead::NONCE_LEN] = rand::array()?;
-    let mut out = Vec::with_capacity(OVERHEAD + masked.len() + value.len());
+    let mut out = Vec::with_capacity(OVERHEAD + value.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(key_id.as_bytes());
     out.extend_from_slice(&nonce);
-    out.extend_from_slice(&masked_len.to_be_bytes());
-    out.extend_from_slice(masked);
     let ciphertext = aead::seal_with_nonce(dek.as_bytes(), &nonce, &aad(&out, ctx)?, value)?;
     out.extend_from_slice(&ciphertext);
     Ok(out)
@@ -112,60 +107,41 @@ pub fn seal(
 /// The format doesn't store the ciphertext's length (it runs to the end), so a truncation
 /// inside the ciphertext parses and is caught by the tag check in [`open`].
 pub fn parse(bytes: &[u8]) -> Result<Header<'_>, CryptoError> {
-    let malformed = CryptoError::MalformedEnvelope;
-    if !is_envelope(bytes) {
-        return Err(malformed);
-    }
-    let header = bytes
-        .get(..HEADER_LEN)
-        .ok_or(CryptoError::MalformedEnvelope)?;
-    let key_id = KeyId::from_slice(&header[MAGIC.len()..MAGIC.len() + KeyId::LEN])
-        .ok_or(CryptoError::MalformedEnvelope)?;
-    let mut nonce = [0u8; aead::NONCE_LEN];
-    nonce.copy_from_slice(&header[MAGIC.len() + KeyId::LEN..MASKED_LEN_AT]);
-    let mut len = [0u8; 4];
-    len.copy_from_slice(&header[MASKED_LEN_AT..HEADER_LEN]);
-    let masked_end = usize::try_from(u32::from_be_bytes(len))
-        .ok()
-        .and_then(|n| HEADER_LEN.checked_add(n))
-        .ok_or(CryptoError::MalformedEnvelope)?;
-    let authenticated = bytes
-        .get(..masked_end)
-        .ok_or(CryptoError::MalformedEnvelope)?;
-    let ciphertext = bytes
-        .get(masked_end..)
-        .ok_or(CryptoError::MalformedEnvelope)?;
-    if ciphertext.len() < aead::TAG_LEN {
+    if !is_envelope(bytes) || bytes.len() < OVERHEAD {
         return Err(CryptoError::MalformedEnvelope);
     }
+    let (header, ciphertext) = bytes.split_at(HEADER_LEN);
+    let key_id =
+        KeyId::from_slice(&header[MAGIC.len()..NONCE_AT]).ok_or(CryptoError::MalformedEnvelope)?;
+    let mut nonce = [0u8; aead::NONCE_LEN];
+    nonce.copy_from_slice(&header[NONCE_AT..]);
     Ok(Header {
         key_id,
         nonce,
-        masked: &authenticated[HEADER_LEN..],
-        authenticated,
+        header,
         ciphertext,
     })
 }
 
-/// Decrypt and verify. Fails if the DEK, the context or any byte of the envelope (masked
-/// copy included) differs from what [`seal`] used.
+/// Decrypt and verify. Fails if the DEK, the context or any byte of the envelope differs
+/// from what [`seal`] used.
 pub fn open(dek: &Dek, header: &Header<'_>, ctx: &Context<'_>) -> Result<Vec<u8>, CryptoError> {
     aead::open(
         dek.as_bytes(),
         &header.nonce,
-        &aad(header.authenticated, ctx)?,
+        &aad(header.header, ctx)?,
         header.ciphertext,
     )
 }
 
-fn aad(authenticated: &[u8], ctx: &Context<'_>) -> Result<Vec<u8>, CryptoError> {
+fn aad(header: &[u8], ctx: &Context<'_>) -> Result<Vec<u8>, CryptoError> {
     let len = |b: &[u8]| {
         u32::try_from(b.len())
             .map(u32::to_be_bytes)
             .map_err(|_| CryptoError::ValueTooLong)
     };
     Ok([
-        authenticated,
+        header,
         &[ctx.kind as u8],
         &len(ctx.key)?,
         ctx.key,
@@ -180,13 +156,12 @@ mod tests {
     use super::*;
 
     const KEY: &[u8] = b"user:42:note";
-    const VALUE: &[u8] = b"call 98765 43210 or mail test.user@example.com";
-    const MASKED: &[u8] = b"call <PHONE_IN> or mail <EMAIL>";
+    const VALUE: &[u8] = b"hello, call 98765 43210 or mail test.user@example.com";
 
     fn sealed(value: &[u8], ctx: &Context<'_>) -> (Dek, Vec<u8>) {
         let dek = Dek::generate().unwrap();
         let key_id = KeyId::generate().unwrap();
-        let env = seal(&dek, key_id, MASKED, value, ctx).unwrap();
+        let env = seal(&dek, key_id, value, ctx).unwrap();
         (dek, env)
     }
 
@@ -198,9 +173,7 @@ mod tests {
     fn seal_then_open_round_trips() {
         let ctx = Context::string(KEY);
         let (dek, env) = sealed(VALUE, &ctx);
-        let header = parse(&env).unwrap();
-        assert_eq!(header.masked, MASKED);
-        assert_eq!(open(&dek, &header, &ctx).unwrap(), VALUE);
+        assert_eq!(open_bytes(&dek, &env, &ctx).unwrap(), VALUE);
     }
 
     #[test]
@@ -213,29 +186,30 @@ mod tests {
     }
 
     #[test]
-    fn overhead_is_52_bytes_plus_the_masked_copy() {
+    fn overhead_is_48_bytes() {
         let ctx = Context::string(KEY);
         let (_, env) = sealed(VALUE, &ctx);
-        assert_eq!(OVERHEAD, 52);
-        assert_eq!(env.len(), VALUE.len() + MASKED.len() + 52);
+        assert_eq!(HEADER_LEN, 32);
+        assert_eq!(OVERHEAD, 48);
+        assert_eq!(env.len(), VALUE.len() + 48);
     }
 
     #[test]
-    fn the_plaintext_is_not_in_the_envelope() {
+    fn no_part_of_the_value_is_in_the_envelope() {
         let ctx = Context::string(KEY);
         let (_, env) = sealed(VALUE, &ctx);
-        assert!(!env.windows(10).any(|w| w == b"98765 4321"));
-        assert!(!env.windows(5).any(|w| w == b"test."));
+        for word in [&b"hello"[..], b"98765", b"test."] {
+            assert!(!env.windows(word.len()).any(|w| w == word));
+        }
     }
 
     #[test]
     fn every_truncated_prefix_fails_without_panicking() {
         let ctx = Context::string(KEY);
         let (dek, env) = sealed(VALUE, &ctx);
-        let tag_starts = HEADER_LEN + MASKED.len() + aead::TAG_LEN;
         for len in 0..env.len() {
             let prefix = &env[..len];
-            if len < tag_starts {
+            if len < OVERHEAD {
                 assert!(parse(prefix).is_err(), "parse accepted {len} bytes");
             } else {
                 // Cut inside the ciphertext: parses, but the tag check fails.
@@ -244,16 +218,6 @@ mod tests {
                     "opened {len} bytes"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn masked_len_past_the_end_is_an_error() {
-        let ctx = Context::string(KEY);
-        let (_, mut env) = sealed(VALUE, &ctx);
-        for len in [env.len() as u32, u32::MAX] {
-            env[MASKED_LEN_AT..HEADER_LEN].copy_from_slice(&len.to_be_bytes());
-            assert!(matches!(parse(&env), Err(CryptoError::MalformedEnvelope)));
         }
     }
 
@@ -267,13 +231,16 @@ mod tests {
     }
 
     #[test]
-    fn a_flipped_bit_in_the_masked_copy_fails_open() {
+    fn a_flipped_bit_in_the_header_fails_open() {
         let ctx = Context::string(KEY);
         let (dek, env) = sealed(VALUE, &ctx);
-        for i in HEADER_LEN..HEADER_LEN + MASKED.len() {
-            let mut bad = env.clone();
-            bad[i] ^= 0x01;
-            assert!(open_bytes(&dek, &bad, &ctx).is_err(), "byte {i}");
+        // Skip the magic: changing it makes the value a non-envelope, tested above.
+        for i in MAGIC.len()..HEADER_LEN {
+            for bit in 0..8 {
+                let mut bad = env.clone();
+                bad[i] ^= 1 << bit;
+                assert!(open_bytes(&dek, &bad, &ctx).is_err(), "byte {i} bit {bit}");
+            }
         }
     }
 
@@ -286,6 +253,15 @@ mod tests {
             bad[i] ^= 0x01;
             assert!(open_bytes(&dek, &bad, &ctx).is_err(), "byte {i}");
         }
+    }
+
+    #[test]
+    fn an_empty_value_is_still_authenticated() {
+        let ctx = Context::string(KEY);
+        let (dek, env) = sealed(b"", &ctx);
+        assert_eq!(env.len(), OVERHEAD);
+        assert_eq!(open_bytes(&dek, &env, &ctx).unwrap(), b"");
+        assert!(open_bytes(&dek, &env, &Context::string(b"other")).is_err());
     }
 
     #[test]

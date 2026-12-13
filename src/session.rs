@@ -2,8 +2,9 @@
 //!
 //! With TLS configured, the TLS handshake comes first. It is bounded by
 //! [`HANDSHAKE_TIMEOUT`] and by shutdown, and its outcome is logged: the negotiated key
-//! exchange group (`kx=X25519MLKEM768` for the hybrid post-quantum exchange), TLS version
-//! and cipher suite. A client that fails the handshake (including a plain TCP client) is
+//! exchange group (`kx=X25519MLKEM768` for the hybrid post-quantum exchange), TLS version,
+//! cipher suite, and whether the client had to retry with another key share
+//! (`handshake=FullWithHelloRetryRequest`). A client that fails the handshake (including a plain TCP client) is
 //! disconnected without a reply.
 //!
 //! Commands are handled strictly one at a time. If a client pipelines, the extra
@@ -85,6 +86,7 @@ async fn handshake(
                 kx = %name_or_none(tls::negotiated_group(conn)),
                 version = %name_or_none(conn.protocol_version()),
                 suite = %name_or_none(conn.negotiated_cipher_suite().map(|s| s.suite())),
+                handshake = %name_or_none(conn.handshake_kind()),
                 "TLS established"
             );
             Some(stream)

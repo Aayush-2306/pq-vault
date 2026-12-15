@@ -26,6 +26,9 @@ jobs:
         shell: pwsh # same PowerShell syntax on both OSes
     env:
       CARGO_TERM_COLOR: always
+      # rustls's aws-lc-rs provider builds AWS-LC from C. On x86_64 Windows this uses
+      # prebuilt NASM objects instead of needing NASM installed; Linux ignores it.
+      AWS_LC_SYS_PREBUILT_NASM: 1
     steps:
       - uses: actions/checkout@v4
 

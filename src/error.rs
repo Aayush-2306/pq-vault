@@ -35,6 +35,13 @@ pub enum ConfigError {
 
     #[error("invalid config: {0}")]
     Invalid(String),
+
+    #[error(
+        "listen = {0} is not a loopback address, so passwords and values would cross the \
+         network in plain text. Add a [tls] section, or set \
+         allow_plaintext_non_loopback = true if the network is trusted"
+    )]
+    PlaintextNonLoopback(SocketAddr),
 }
 
 /// An error sent back to the Redis client. The `Display` text is the exact RESP error
@@ -87,6 +94,14 @@ pub enum ReplyError {
     /// or written under another master key). Nothing of the value is returned.
     #[error("ERR stored value failed integrity check")]
     IntegrityCheck,
+
+    /// The session's role may not run this command. Holds the lowercase command name.
+    #[error("NOPERM this user has no permissions to run the '{0}' command")]
+    NoPerm(&'static str),
+
+    /// A command that needs the keystore, on a proxy started without `[crypto]`.
+    #[error("ERR encryption is not configured")]
+    EncryptionNotConfigured,
 
     /// A failure inside the proxy (e.g. a value scan task failed). Nothing was forwarded.
     #[error("ERR internal error")]

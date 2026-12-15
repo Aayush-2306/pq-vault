@@ -1,9 +1,14 @@
 //! Accept loop: one tokio task per client connection.
+//!
+//! With TLS configured, every connection must complete a TLS handshake; there's no
+//! plaintext fallback. The handshake runs in the connection's own task (see
+//! [`session::run`]), so a slow client can't hold up the accept loop.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
@@ -29,6 +34,7 @@ pub async fn run(
     policy: Policy,
     detector: Detector,
     keystore: Option<Arc<Keystore>>,
+    tls: Option<TlsAcceptor>,
     shutdown: CancellationToken,
 ) {
     let shared = Arc::new(Shared {
@@ -49,6 +55,7 @@ pub async fn run(
                     sessions.spawn(session::run(
                         stream,
                         peer,
+                        tls.clone(),
                         shared.clone(),
                         config.max_frame_bytes,
                         shutdown.child_token(),
@@ -82,7 +89,9 @@ pub async fn run(
         values_encrypted = shared.stats.values_encrypted(),
         erased_reads = shared.stats.erased_reads(),
         integrity_failures = shared.stats.integrity_failures(),
-        "redaction totals"
+        subjects_forgotten = shared.stats.subjects_forgotten(),
+        tls_handshake_failures = shared.stats.tls_handshake_failures(),
+        "totals"
     );
 }
 
@@ -106,6 +115,7 @@ mod tests {
             config(),
             Policy::allow_all(),
             Detector::new().unwrap(),
+            None,
             None,
             token.clone(),
         ));

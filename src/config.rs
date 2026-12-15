@@ -48,6 +48,26 @@ pub struct FileConfig {
     pub users: Vec<FileUser>,
     /// Required when the policy has an `encrypt` rule.
     pub crypto: Option<CryptoConfig>,
+    /// When present, the listener accepts only TLS connections.
+    pub tls: Option<TlsConfig>,
+    /// Without TLS, `listen` must be a loopback address unless this is set.
+    #[serde(default)]
+    pub allow_plaintext_non_loopback: bool,
+}
+
+/// The client listener's TLS certificate. Relative paths are relative to pqv.toml's
+/// directory. `pq-vault gen-cert` makes a self-signed pair for development.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM certificate chain, leaf first.
+    pub cert_file: PathBuf,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1).
+    pub key_file: PathBuf,
+    /// Offer only the hybrid post-quantum group X25519MLKEM768; clients that can't use it
+    /// fail the handshake. When false, it is preferred and classical groups are a fallback.
+    #[serde(default)]
+    pub require_post_quantum: bool,
 }
 
 /// Where the encryption keys live. Relative paths are relative to pqv.toml's directory.
@@ -122,6 +142,7 @@ pub struct Config {
     pub upstream: UpstreamConfig,
     pub users: Vec<User>,
     pub crypto: Option<CryptoConfig>,
+    pub tls: Option<TlsConfig>,
 }
 
 impl Config {
@@ -136,6 +157,10 @@ impl Config {
         if let Some(crypto) = &mut config.crypto {
             crypto.master_key_file = relative_to_config(path, &crypto.master_key_file);
             crypto.keystore_file = relative_to_config(path, &crypto.keystore_file);
+        }
+        if let Some(tls) = &mut config.tls {
+            tls.cert_file = relative_to_config(path, &tls.cert_file);
+            tls.key_file = relative_to_config(path, &tls.key_file);
         }
         Ok(config)
     }
@@ -163,6 +188,13 @@ impl Config {
         }
         if up.connect_timeout_ms == 0 || up.request_timeout_ms == 0 {
             return Err(ConfigError::Invalid("upstream timeouts must be > 0".into()));
+        }
+        // Plain TCP is only acceptable where nobody else can see it.
+        if !file.listen.ip().is_loopback()
+            && file.tls.is_none()
+            && !file.allow_plaintext_non_loopback
+        {
+            return Err(ConfigError::PlaintextNonLoopback(file.listen));
         }
         if file.users.is_empty() {
             return Err(ConfigError::Invalid(
@@ -206,6 +238,7 @@ impl Config {
             upstream: file.upstream,
             users,
             crypto: file.crypto,
+            tls: file.tls,
         })
     }
 }
@@ -293,6 +326,59 @@ mod tests {
             Path::new("..").join("data").join("keystore.redb")
         );
         assert_eq!(crypto.dek_cache_entries, 10_000);
+    }
+
+    #[test]
+    fn tls_section_is_optional_and_post_quantum_is_preferred_not_required_by_default() {
+        let cfg = Config::from_toml_str(VALID, both_passwords()).unwrap();
+        assert_eq!(cfg.tls, None);
+
+        let text = format!("{VALID}\n[tls]\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"\n");
+        let tls = Config::from_toml_str(&text, both_passwords())
+            .unwrap()
+            .tls
+            .unwrap();
+        assert_eq!(tls.cert_file, PathBuf::from("c.pem"));
+        assert!(!tls.require_post_quantum);
+
+        let required = format!("{text}require_post_quantum = true\n");
+        let tls = Config::from_toml_str(&required, both_passwords())
+            .unwrap()
+            .tls
+            .unwrap();
+        assert!(tls.require_post_quantum);
+
+        let typo = text.replace("key_file", "keyfile");
+        let err = Config::from_toml_str(&typo, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err}");
+    }
+
+    #[test]
+    fn non_loopback_listen_without_tls_is_refused() {
+        let text = VALID.replace("127.0.0.1:6390", "0.0.0.0:6390");
+        let err = Config::from_toml_str(&text, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::PlaintextNonLoopback(_)), "{err}");
+        assert!(err.to_string().contains("[tls]"), "{err}");
+
+        let lan = VALID.replace("127.0.0.1:6390", "192.168.1.20:6390");
+        let err = Config::from_toml_str(&lan, both_passwords()).unwrap_err();
+        assert!(matches!(err, ConfigError::PlaintextNonLoopback(_)), "{err}");
+    }
+
+    #[test]
+    fn non_loopback_listen_is_allowed_with_tls_or_an_explicit_opt_out() {
+        let open = VALID.replace("127.0.0.1:6390", "0.0.0.0:6390");
+        let with_tls = format!("{open}\n[tls]\ncert_file = \"c.pem\"\nkey_file = \"k.pem\"\n");
+        assert!(Config::from_toml_str(&with_tls, both_passwords()).is_ok());
+
+        let opted_out = open.replace(
+            "default_user",
+            "allow_plaintext_non_loopback = true\ndefault_user",
+        );
+        assert!(Config::from_toml_str(&opted_out, both_passwords()).is_ok());
+
+        let ipv6_loopback = VALID.replace("127.0.0.1:6390", "[::1]:6390");
+        assert!(Config::from_toml_str(&ipv6_loopback, both_passwords()).is_ok());
     }
 
     #[test]

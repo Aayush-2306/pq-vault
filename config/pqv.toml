@@ -19,6 +19,14 @@ master_key_file = "../keys/master.key"      # create once: cargo run -- keygen -
 keystore_file = "../data/keystore.redb"     # wrapped per-subject data keys; created if missing
 dek_cache_entries = 10000                   # unwrapped data keys kept in memory (0 = no cache)
 
+# TLS for client connections. When this section is present, only TLS clients are accepted.
+# Create a development certificate once with: cargo run -- gen-cert --out-dir keys
+# Without [tls], listen must be a loopback address (or set allow_plaintext_non_loopback = true).
+# [tls]
+# cert_file = "../keys/tls-cert.pem"
+# key_file = "../keys/tls-key.pem"
+# require_post_quantum = false             # true: offer only X25519MLKEM768; other clients fail the handshake
+
 [[users]]
 name = "admin"
 role = "admin"

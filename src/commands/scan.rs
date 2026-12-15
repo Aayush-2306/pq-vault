@@ -70,6 +70,8 @@ pub struct Stats {
     values_encrypted: AtomicU64,
     erased_reads: AtomicU64,
     integrity_failures: AtomicU64,
+    pub(super) subjects_forgotten: AtomicU64,
+    tls_handshake_failures: AtomicU64,
 }
 
 impl Stats {
@@ -102,6 +104,20 @@ impl Stats {
     /// Stored values that failed to parse or decrypt.
     pub fn integrity_failures(&self) -> u64 {
         self.integrity_failures.load(Ordering::Relaxed)
+    }
+
+    /// Client connections that failed or timed out in the TLS handshake.
+    pub fn tls_handshake_failures(&self) -> u64 {
+        self.tls_handshake_failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_tls_handshake_failure(&self) {
+        self.tls_handshake_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `PQV.FORGET` calls that deleted a subject's key.
+    pub fn subjects_forgotten(&self) -> u64 {
+        self.subjects_forgotten.load(Ordering::Relaxed)
     }
 }
 
@@ -394,7 +410,7 @@ fn keystore(shared: &Shared) -> Result<&Arc<Keystore>, ReplyError> {
 
 /// Run `f` on tokio's blocking pool. If the task panics or the runtime is shutting down,
 /// the command fails (nothing is forwarded).
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     command: &str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ReplyError> {
@@ -406,7 +422,7 @@ async fn blocking<T: Send + 'static>(
 
 /// Crypto and keystore errors never reach the client in detail. The log says what failed,
 /// never the key name or value.
-fn crypto_failure(command: &str, e: &CryptoError) -> ReplyError {
+pub(super) fn crypto_failure(command: &str, e: &CryptoError) -> ReplyError {
     error!(command, error = %e, "encryption or keystore failure; command not forwarded");
     ReplyError::Internal
 }

@@ -1,9 +1,11 @@
 [package]
 name = "pq-vault"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Post-quantum privacy gateway for Redis-protocol data stores"
+repository = "https://github.com/Aayush-2306/pq-vault"
+license = "MIT"
 publish = false
 
 [features]

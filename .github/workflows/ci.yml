@@ -90,6 +90,44 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --test blobasaur -- --ignored
 
+      # The Linux commands of the README's quickstart and docs/tls.md, so they keep working.
+      - name: Quickstart from the README
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          NO_COLOR: 1
+        run: |
+          set -euo pipefail
+          start() {
+            cargo run > proxy.log 2>&1 &
+            for _ in $(seq 60); do grep -q 'PQ-Vault listening' proxy.log && return; sleep 1; done
+            cat proxy.log; return 1
+          }
+          cli() {
+            timeout 60 docker run --rm --network host -v "$PWD/keys:/certs:ro" redis:8 \
+              redis-cli -h 127.0.0.1 --no-auth-warning "$@"
+          }
+          admin=(-p 6390 --user admin --pass change-me-admin)
+          analyst=(-p 6390 --user analyst --pass change-me-analyst)
+          tls=(--tls --cacert /certs/tls-cert.pem)
+
+          cp .env.example .env
+          cargo run -- keygen --out keys/master.key
+          start
+          cli "${admin[@]}" SET user:42:note "call 98765 43210"
+          test "$(cli "${admin[@]}" GET user:42:note)" = "call 98765 43210"
+          test "$(cli "${analyst[@]}" GET user:42:note)" = "call <PHONE_IN>"
+          cli -p 6379 --no-raw GET user:42:note | grep '^"PQV1' > /dev/null
+          pkill -INT -x pq-vault; wait
+
+          cargo run -- gen-cert --out-dir keys
+          sed -i -E 's/^# (\[tls\]|cert_file|key_file)/\1/' config/pqv.toml
+          start
+          test "$(cli "${admin[@]}" "${tls[@]}" PQV.FORGET 42)" = 1
+          test -z "$(cli "${admin[@]}" "${tls[@]}" GET user:42:note)"
+          grep -q 'kx=X25519MLKEM768' proxy.log
+          pkill -INT -x pq-vault; wait
+
       - name: blobasaur logs on failure
         if: failure() && runner.os == 'Linux'
         run: docker compose logs

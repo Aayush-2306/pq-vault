@@ -53,6 +53,17 @@ jobs:
       - name: Unit and integration tests (fake upstream)
         run: cargo test
 
+      - name: Evaluation tests
+        run: cargo test --example eval --features synthetic
+
+      # The report has a fixed seed and no date, so a difference means the committed numbers
+      # no longer describe the detector. Re-run the command and commit the result.
+      - name: Detection report is up to date
+        if: runner.os == 'Linux'
+        run: |
+          cargo run --example eval --features synthetic
+          git diff --exit-code bench/results/phase5-eval.md
+
       # Windows runners cannot run Linux containers, so real-blobasaur tests run on Linux only.
       # blobasaur is started with docker compose rather than a `services:` container,
       # because a service container starts before checkout and cannot mount our config.

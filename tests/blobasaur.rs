@@ -2,13 +2,14 @@
 //!
 //! Ignored by default because they need Docker:
 //!     docker compose up -d
-//!     cargo test -- --ignored
+//!     cargo test --test blobasaur -- --ignored
 //! The upstream address can be overridden with PQV_TEST_UPSTREAM (default 127.0.0.1:6379).
 //! Keys are unique per test run so reruns don't see old data. Values are synthetic.
 
 mod common;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
@@ -231,4 +232,65 @@ async fn encrypted_values_are_unreadable_in_blobasaur_and_readable_by_role() {
 
     let _: i64 = q(&mut admin, redis::cmd("DEL").arg(&key)).await;
     let _: i64 = q(&mut admin, redis::cmd("HDEL").arg(&ns).arg("note")).await;
+}
+
+/// Run `tools/leak-scan.ps1` through the proxy at `proxy`. Returns its exit code and output.
+async fn leak_scan(proxy: SocketAddr) -> (Option<i32>, String) {
+    let run = move |shell: &str| {
+        std::process::Command::new(shell)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tools")
+                    .join("leak-scan.ps1"),
+            )
+            .args(["-Port", &proxy.port().to_string()])
+            .env("PQV_ADMIN_PASSWORD", ADMIN_PASSWORD)
+            .output()
+    };
+    // On the blocking pool: the proxy runs on this test's runtime and must keep serving.
+    let output = tokio::task::spawn_blocking(move || match run("pwsh") {
+        // Windows without PowerShell 7 still has Windows PowerShell.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => run("powershell"),
+        result => result,
+    })
+    .await
+    .unwrap()
+    .expect("PowerShell runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code(), text)
+}
+
+#[tokio::test]
+#[ignore = "needs blobasaur: docker compose up -d"]
+async fn leak_scan_finds_nothing_under_the_shipped_policy() {
+    let policy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("policy.toml");
+    let (_dir, keystore) = temp_keystore();
+    let proxy = start_proxy_full(
+        config(upstream(), 1024 * 1024),
+        Policy::load(&policy).unwrap(),
+        Some(keystore),
+    )
+    .await;
+    let (code, output) = leak_scan(proxy).await;
+    assert_eq!(code, Some(0), "{output}");
+}
+
+/// The same scan must fail when values are stored in plaintext. Otherwise the test above
+/// would prove nothing.
+#[tokio::test]
+#[ignore = "needs blobasaur: docker compose up -d"]
+async fn leak_scan_catches_values_stored_in_plaintext() {
+    let proxy = start_proxy(config(upstream(), 1024 * 1024)).await;
+    let (code, output) = leak_scan(proxy).await;
+    assert_eq!(code, Some(1), "{output}");
+    for kind in ["Aadhaar digits", "card digits", "phone digits", "PAN"] {
+        assert!(output.contains(kind), "{kind} not reported: {output}");
+    }
 }

@@ -1,7 +1,10 @@
 # Connecting over TLS
 
+Set up the proxy first, as in the [README quickstart](../README.md#quickstart): `.env`,
+the master key, and blobasaur running.
+
 The proxy's client listener can require TLS 1.3. It prefers the hybrid post-quantum key
-exchange **X25519MLKEM768** and can be set to require it. See `docs/threat-model.md` for
+exchange **X25519MLKEM768** and can be set to require it. See [threat-model.md](threat-model.md) for
 what this protects and what it doesn't.
 
 ## 1. Create a development certificate
@@ -34,12 +37,22 @@ cargo run -- --config config/pqv.toml
 
 ## 3. Connect with redis-cli
 
-redis-cli runs in Docker and reaches the proxy through `host.docker.internal`. Mount the
-certificate so redis-cli can verify the proxy:
+redis-cli runs in Docker. Mount the certificate so it can verify the proxy.
+
+On Windows, containers reach the proxy through `host.docker.internal`:
 
 ```powershell
 docker run --rm -it -v ${PWD}/keys:/certs:ro redis:8 `
   redis-cli -h host.docker.internal -p 6390 --tls --cacert /certs/tls-cert.pem `
+  --user admin --pass <admin password>
+```
+
+On Linux, `host.docker.internal` can't reach a proxy that listens on loopback, so use the
+host's network:
+
+```bash
+docker run --rm -it --network host -v "$PWD/keys:/certs:ro" redis:8 \
+  redis-cli -h 127.0.0.1 -p 6390 --tls --cacert /certs/tls-cert.pem \
   --user admin --pass <admin password>
 ```
 
@@ -53,8 +66,8 @@ TLS established kx=X25519MLKEM768 version=TLSv1_3 suite=TLS13_AES_256_GCM_SHA384
 ## Which group does redis-cli negotiate?
 
 redis-cli uses the system OpenSSL of its image. ML-KEM support arrived in OpenSSL 3.5,
-whose default key shares are X25519MLKEM768 and X25519. redis-cli has no option to choose
-groups.
+whose default key shares are X25519MLKEM768 and X25519. redis-cli 8.12 can also set the
+groups itself (`--tls-groups`); the table shows the defaults. redis-cli 7.4 has no such option.
 
 These were measured against the proxy on 2026-12-14. The OpenSSL versions come from
 `dpkg -s` in each image.

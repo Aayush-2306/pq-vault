@@ -1,8 +1,52 @@
-# Threat model (draft)
+# Threat model
 
-This file grows phase by phase. Phase 5 turns it into the full threat model.
+What PQ-Vault protects, against whom, and where the protection stops. The summary comes
+first; the sections after it give the details and the reasons.
 
-## Known limitations (Phase 1)
+## Summary
+
+### What is protected
+
+1. **Values** written under an `encrypt` rule: unreadable in the store, and a changed or
+   moved envelope is detected.
+2. **PII in values** written under a `redact` rule: replaced before it reaches the store.
+3. **PII in what analysts read**: masked, as far as the detector recognises it.
+4. **Erasure**: after `PQV.FORGET`, a person's encrypted values can't be read through the
+   proxy, by anyone.
+5. **Traffic between client and proxy**, when `[tls]` is on.
+
+### Who is trusted
+
+- **The proxy host and process.** They hold the master key while running.
+- **Admins.** They can read and erase everything.
+- **Whoever holds both `master.key` and its passphrase.** Together they unlock every key.
+- **Nobody else.** blobasaur, its disks, its backups and the network are not trusted with
+  values under an `encrypt` rule.
+
+### What each attacker can do
+
+| Attacker | Can | Can't |
+|---|---|---|
+| Reads blobasaur's files or backups, or the link to it | See key names, field names, sizes, and values under `allow` rules | Read values under `encrypt` rules, or PII the detector replaced under `redact` rules |
+| Writes to blobasaur directly | Delete values, break them, put back an older envelope of the same key, or replace one with plaintext of their own | Read an envelope, or forge or move one without the read failing |
+| Logged in as analyst | Read masked values, including PII the detector misses; write and delete values | Read the PII the detector finds, or erase a person |
+| Not logged in, can reach the proxy | Hold connections open (there is no connection limit) and guess passwords (there is no rate limit) | Run any data command, or learn which commands exist |
+| Watches client traffic, with `[tls]` | See who connects, when, and how much | Read or change it, now or later with a quantum computer (if the session used X25519MLKEM768) |
+| Watches client traffic, without `[tls]` | Read everything, including passwords | – |
+| Steals `keystore.redb` alone | Count the subjects and see their ids | Recover any data key: they are wrapped with ML-KEM-768 |
+| Steals `keystore.redb` and `master.key` | Guess the passphrase offline, at about 0.1 s and 64 MiB per guess | Skip the passphrase |
+| Controls the proxy host, or an admin account | Read everything | – |
+
+### How it is checked
+
+- `tools/leak-scan.ps1` writes synthetic PII through the proxy and searches the raw bytes of
+  blobasaur's files for it. CI runs it too, together with a run that must find the values
+  when encryption is off.
+- `bench/results/phase5-eval.md` measures the detector on labelled synthetic records.
+- The integration tests in `tests/` cover tampering, moved envelopes, roles, erasure and the
+  TLS key exchange.
+
+## General limits
 
 ### A timed-out write may still have been applied
 
@@ -22,13 +66,18 @@ Passwords from the config are wiped (`Zeroizing`), and so are the proxy's own co
 The password a client sends in `AUTH` arrives inside the codec's read buffer as `Bytes`, which
 the proxy cannot reliably wipe.
 
+### Password guessing
+
+Failed logins are logged as warnings but not limited: there is no lockout and no delay. Use
+long random passwords.
+
 ### Plain TCP without `[tls]`
 
 Without a `[tls]` section, AUTH passwords and values cross the network in clear text. The
 proxy refuses to start on a non-loopback `listen` address without TLS, unless
-`allow_plaintext_non_loopback = true` is set. TLS arrived in Phase 4 (see below).
+`allow_plaintext_non_loopback = true` is set. See "Client connections: TLS" below.
 
-## Detection limits (Phase 2)
+## Detection limits
 
 Under a `redact` rule, the proxy replaces the PII it recognises before a value reaches
 blobasaur. These are the gaps an operator should know about.
@@ -41,14 +90,14 @@ blobasaur. These are the gaps an operator should know about.
 - **Values that aren't valid UTF-8.** They can't be scanned as text, so they are forwarded
   unchanged. The proxy counts them (`non_utf8_skipped`, logged at shutdown).
 - **Writes that existed before the rule.** Redaction happens on SET and HSET only. Data
-  already in blobasaur is not rewritten when a rule is added. Since Phase 3, analysts get
-  such values masked on read, but blobasaur still holds them as written.
+  already in blobasaur is not rewritten when a rule is added. Analysts get such values
+  masked on read, but blobasaur still holds them as written.
 
 ### What the patterns miss
 
 - **PII without a pattern**, such as names, addresses and dates of birth. Regex detection
   only finds the five kinds it knows (Aadhaar, PAN, card, Indian mobile, email). Names
-  need a model (Presidio, Phase 6).
+  need a language model such as Presidio (future work).
 - **Numbers written in non-ASCII digits**, e.g. Devanagari `९८७६५४३२१०`. Patterns use
   `[0-9]` only. In the regex crate `\d` would match every Unicode digit, but then the
   checksums and boundaries would need to understand them too.
@@ -69,7 +118,8 @@ blobasaur. These are the gaps an operator should know about.
   1 in 10 random numbers of the right shape, so some order ids, invoice numbers and
   timestamps will be redacted as Aadhaar or card numbers. Cards must start with 2–6 or 8,
   which rules out 13-digit millisecond timestamps (they start with 1). Context words such as
-  "Aadhaar" or "card" near the number would improve precision; that is Phase 6 work.
+  "Aadhaar" or "card" near the number would improve precision; that is future work.
+  `bench/results/phase5-eval.md` has measured rates.
 - **Any 10-digit number starting with 6–9 is a phone number** to the detector. There is
   no checksum for phones.
 
@@ -90,7 +140,7 @@ A client sending maximum-size (1 MiB) crafted values can still use about 165 ms 
 request on a blocking thread; it must have logged in first. If a scan task fails, the command fails
 with `ERR internal error` and nothing is forwarded.
 
-## Encryption (Phase 3)
+## Encryption
 
 Under an `encrypt` rule every value is encrypted with its data subject's own key (DEK),
 whether or not it contains PII. Each DEK is wrapped with ML-KEM-768 under one master key,
@@ -117,14 +167,14 @@ for the costs.
   builds from the decrypted value on each read (detect + redact, or `<BINARY>` if it isn't
   UTF-8). Because masking happens on read, a better detector also protects values that
   were written earlier.
-- **Erasure.** Deleting a subject's DEK (`PQV.FORGET`, see Phase 4) makes every value of that
+- **Erasure.** Deleting a subject's DEK (`PQV.FORGET`, see below) makes every value of that
   subject read as `nil` for both roles. A new key for the same subject doesn't bring old
   values back, because their key id no longer matches.
 
 ### What it does not protect
 
 - **Analyst reads depend on the detector.** PII the detector misses (names, addresses,
-  unusual formats; see Phase 2 above) can appear in an analyst's read. Encryption protects
+  unusual formats; see "Detection limits") can appear in an analyst's read. Encryption protects
   the stored value, not the analyst view.
 - **Key names, field names and sizes.** These are stored in the clear, and the subject id
   sits in the key (`user:42:note`), so the store shows which values belong to the same
@@ -146,8 +196,8 @@ for the costs.
   FIPS 140-3 validated module, an HSM or a cloud KMS for key wrapping.
 - **Where the post-quantum protection applies.** ML-KEM-768 protects the wrapped DEKs in
   the keystore against "harvest now, decrypt later". The values themselves use AES-256,
-  a symmetric cipher that keeps a large security margin against quantum attacks. The link
-  between client and proxy is plain TCP until Phase 4 brings TLS with X25519MLKEM768.
+  a symmetric cipher that keeps a large security margin against quantum attacks. With
+  `[tls]`, the key exchange between client and proxy is post-quantum too.
 - **Nonce budget.** Every value gets a random 96-bit nonce. NIST's limit for random nonces
   is 2^32 encryptions per key. With one DEK per subject, that means about four billion
   writes for a single subject. The proxy doesn't count writes per key.
@@ -202,7 +252,7 @@ and passphrase:
   - A DEK cache miss costs about 11 µs, on the blocking pool.
   - Loading the master key at startup takes about 0.1 s.
 
-## Transport and erasure (Phase 4)
+## Transport and erasure
 
 ### Client connections: TLS
 
@@ -271,9 +321,10 @@ assumes the link is on loopback, or on a private network that only the proxy can
   - envelopes (`encrypt` rules), which reveal only their length.
 - **Reaching blobasaur directly** bypasses the proxy completely. Such a client can:
   - read and write without AUTH, roles or policy;
-  - store plaintext under keys that should be encrypted (analysts still get it masked,
-    because reads mask non-envelope values under protected rules);
-  - delete values, or put back old envelopes (rollback, see Phase 3);
+  - store plaintext under keys that should be encrypted, or overwrite an envelope with it.
+    The proxy returns it like any value that predates the rule (masked for analysts, as is
+    for admins), so a reader can't tell that it was planted;
+  - delete values, or put back old envelopes (rollback, see "Encryption");
   - make reads fail the integrity check.
 
   It can't decrypt envelopes, and it can't fake one for a key it doesn't hold the DEK for.
@@ -281,14 +332,13 @@ assumes the link is on loopback, or on a private network that only the proxy can
 
 ### `PQV.FORGET`
 
-`PQV.FORGET <subject_id>` deletes the subject's DEK from the keystore, using the same path
-and shred lock as the Phase 3 keystore tests. Every envelope of that subject then reads
-as `nil` for every role.
+`PQV.FORGET <subject_id>` deletes the subject's DEK from the keystore, under the shred lock
+described above. Every envelope of that subject then reads as `nil` for every role.
 
 - **Admin-only.** Analysts get `NOPERM`.
 - **Logging.** The log records that an erasure happened, whether a key existed, and (in
   the session span) which user ran it, never the subject id. There is no tamper-evident
-  audit log yet (Phase 6).
+  audit log yet (future work).
 - **Idempotent:** `:1` if a key existed, `:0` otherwise. `:0` doesn't prove that the
   subject never had data: values written under `redact` or `allow` rules were never
   encrypted and aren't affected by FORGET at all.
@@ -300,7 +350,7 @@ as `nil` for every role.
   it can still store an envelope under the deleted key just after it. That value then
   reads as `nil`: it is lost, never revealed. A write that starts after the FORGET gets a
   new key.
-- **The limits from Phase 3 still apply.** redb is copy-on-write, and backups keep deleted
+- **The limits of crypto-shredding above still apply.** redb is copy-on-write, and backups keep deleted
   DEKs, so erasure holds only against someone without the master key and passphrase. Full
   shredding needs master-key rotation.
 - **The subject id travels with the command.** Over plain TCP it is visible on the

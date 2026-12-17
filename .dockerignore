@@ -1,0 +1,7 @@
+# An allowlist: keys/, data/, .env and target/ must never reach a Docker build.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!benches
+!examples

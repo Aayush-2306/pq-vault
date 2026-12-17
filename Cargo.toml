@@ -1,9 +1,11 @@
 [package]
 name = "pq-vault"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Post-quantum privacy gateway for Redis-protocol data stores"
+repository = "https://github.com/Aayush-2306/pq-vault"
+license = "MIT"
 publish = false
 
 [features]
@@ -42,6 +44,12 @@ zeroize = "1.9.2"
 criterion = "0.7.0"
 redis = { version = "1.8.4", features = ["tokio-comp"] }
 tempfile = "3.27.0"
+
+# Detector evaluation; `test = true` runs its unit tests with `cargo test --features synthetic`.
+[[example]]
+name = "eval"
+required-features = ["synthetic"]
+test = true
 
 [[bench]]
 name = "detect"

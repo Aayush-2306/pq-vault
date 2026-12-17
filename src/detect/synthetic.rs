@@ -4,11 +4,17 @@
 //! - Cards use the public test prefixes 4111 and 5555.
 //! - Emails use the reserved `example.com` / `example.org` domains.
 //!
+//! [`corpus`] builds labelled records (a text plus the exact position of every PII value) for
+//! measuring the detector; see `examples/eval.rs`.
+//!
 //! The generator is a tiny seeded xorshift so runs are reproducible. It is not
 //! cryptographic and must never be used for keys.
 
+use std::ops::RangeInclusive;
+
 use super::aadhaar::verhoeff_check_digit;
 use super::card::luhn_check_digit;
+use super::{Finding, PiiKind};
 
 /// xorshift64* pseudo-random generator.
 pub struct Rng(u64);
@@ -179,6 +185,238 @@ pub fn adversarial(size: usize, seed: u64) -> String {
     out
 }
 
+/// What a labelled record is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// PII in formats the patterns are designed to find.
+    Positive,
+    /// No PII, only something that looks like it.
+    HardNegative(&'static str),
+    /// A documented limit of the detector (see `docs/threat-model.md`): PII it is expected
+    /// to miss, or a harmless number it is expected to flag.
+    KnownLimit(&'static str),
+}
+
+/// A text and the PII in it, sorted by position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Labelled {
+    pub text: String,
+    pub expected: Vec<Finding>,
+    pub group: Group,
+}
+
+impl Labelled {
+    fn empty(group: Group) -> Labelled {
+        Labelled {
+            text: String::new(),
+            expected: Vec::new(),
+            group,
+        }
+    }
+
+    /// Append `template` with its first `{}` replaced by `value`. With a `kind`, the value
+    /// is labelled as PII of that kind.
+    fn push(&mut self, template: &str, kind: Option<PiiKind>, value: &str) {
+        let (before, after) = template.split_once("{}").unwrap_or((template, ""));
+        self.text.push_str(before);
+        let start = self.text.len();
+        self.text.push_str(value);
+        let end = self.text.len();
+        self.text.push_str(after);
+        if let Some(kind) = kind {
+            self.expected.push(Finding { kind, start, end });
+        }
+    }
+}
+
+/// Makes one random value.
+type Generator = fn(&mut Rng) -> String;
+
+/// `digits` in groups of four joined by `sep`.
+fn grouped(digits: &str, sep: &str) -> String {
+    let mut out = String::with_capacity(digits.len() * 2);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push_str(sep);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `n` random digits, the first one in `first`.
+fn number(rng: &mut Rng, n: usize, first: RangeInclusive<u8>) -> String {
+    let choices = u64::from(first.end() - first.start()) + 1;
+    let mut d = vec![first.start() + rng.below(choices) as u8];
+    d.extend((1..n).map(|_| rng.digit()));
+    to_text(&d)
+}
+
+/// A value of `kind` in one of the formats its pattern documents as supported.
+fn formatted(rng: &mut Rng, kind: PiiKind) -> String {
+    match kind {
+        PiiKind::Aadhaar => grouped(&aadhaar(rng), rng.pick(&["", " ", "-"])),
+        PiiKind::Card => {
+            let digits = match rng.below(4) {
+                0 => card_with_len(rng, 13),
+                1 => card_with_len(rng, 19),
+                _ => card(rng),
+            };
+            grouped(&digits, rng.pick(&["", " ", "-"]))
+        }
+        PiiKind::Pan => pan(rng),
+        PiiKind::Phone => {
+            let digits = phone(rng);
+            let prefix = rng.pick(&["", "", "+91", "+91 ", "+91-", "91", "91 ", "91-", "0"]);
+            let sep = rng.pick(&["", " ", "-"]);
+            format!("{prefix}{}{sep}{}", &digits[..5], &digits[5..])
+        }
+        PiiKind::Email => email(rng),
+    }
+}
+
+/// Surroundings for a PII value. None contains a digit, so the only numbers in a positive
+/// record are the labelled ones.
+const CONTEXTS: &[&str] = &[
+    "customer shared {} on the call",
+    "please update the record to {}.",
+    "({}) was verified",
+    "{\"contact\": \"{}\"}",
+    "value={};status=open",
+    "note: {}, see ticket",
+    "ग्राहक{}सत्यापित",
+    "{}",
+    // Not used for emails: `_` is part of an address, so the label would be wrong.
+    "acct_{}_old",
+];
+
+/// A record with one to three PII values of random kinds.
+fn positive(rng: &mut Rng) -> Labelled {
+    let mut record = Labelled::empty(Group::Positive);
+    for i in 0..1 + rng.below(3) {
+        if i > 0 {
+            record.text.push_str(" and then ");
+        }
+        let kind = PiiKind::ALL[rng.below(PiiKind::ALL.len() as u64) as usize];
+        let contexts = match kind {
+            PiiKind::Email => &CONTEXTS[..CONTEXTS.len() - 1],
+            _ => CONTEXTS,
+        };
+        let value = formatted(rng, kind);
+        record.push(rng.pick(contexts), Some(kind), &value);
+    }
+    record
+}
+
+/// Values that look like PII but aren't.
+const HARD_NEGATIVES: &[(&str, Generator)] = &[
+    ("13-digit millisecond timestamp", |rng| {
+        // September 2020 to May 2033.
+        (1_600_000_000_000 + rng.below(400_000_000_000)).to_string()
+    }),
+    ("Order ID with a letter prefix", |rng| {
+        let prefix = rng.pick(&["ORD", "INV-", "SO/", "PO_"]);
+        let len = 7 + rng.below(3) as usize;
+        format!("{prefix}{}", number(rng, len, 0..=9))
+    }),
+    ("14–16 digit numeric order ID", |rng| {
+        let len = 14 + rng.below(3) as usize;
+        number(rng, len, 1..=9)
+    }),
+    ("12-digit number failing Verhoeff", aadhaar_invalid),
+    ("10-digit number starting with 0–5", |rng| {
+        number(rng, 10, 0..=5)
+    }),
+];
+
+const NEGATIVE_CONTEXTS: &[&str] = &[
+    "event {} was logged by the worker",
+    "reference {}, please check",
+    "{\"id\": {}}",
+    "id={};status=open",
+    "{}",
+];
+
+/// `n` labelled records: 60% with PII, then 40% hard negatives, split evenly over
+/// [`HARD_NEGATIVES`]. The same seed always gives the same records.
+pub fn corpus(seed: u64, n: usize) -> Vec<Labelled> {
+    let mut rng = Rng::new(seed);
+    let positives = n * 6 / 10;
+    let mut records: Vec<Labelled> = (0..positives).map(|_| positive(&mut rng)).collect();
+    for i in 0..n - positives {
+        let (name, generate) = HARD_NEGATIVES[i % HARD_NEGATIVES.len()];
+        let value = generate(&mut rng);
+        let mut record = Labelled::empty(Group::HardNegative(name));
+        record.push(rng.pick(NEGATIVE_CONTEXTS), None, &value);
+        records.push(record);
+    }
+    records
+}
+
+/// The documented limits: name, the kind it really is (`None` if it isn't PII), the
+/// surrounding text, and the value.
+const KNOWN_LIMITS: &[(&str, Option<PiiKind>, &str, Generator)] = &[
+    (
+        "PAN in lower case",
+        Some(PiiKind::Pan),
+        "PAN is {}",
+        |rng| pan(rng).to_ascii_lowercase(),
+    ),
+    (
+        "Phone grouped 3-3-4",
+        Some(PiiKind::Phone),
+        "call {} today",
+        |rng| {
+            let p = phone(rng);
+            format!("{} {} {}", &p[..3], &p[3..6], &p[6..])
+        },
+    ),
+    (
+        "Phone in Devanagari digits",
+        Some(PiiKind::Phone),
+        "call {} today",
+        |rng| {
+            let digits = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
+            let p = phone(rng);
+            p.bytes().map(|b| digits[usize::from(b - b'0')]).collect()
+        },
+    ),
+    (
+        "Phone glued to letters",
+        Some(PiiKind::Phone),
+        "see ref{} today",
+        phone,
+    ),
+    (
+        "Aadhaar separated by dots",
+        Some(PiiKind::Aadhaar),
+        "Aadhaar {} given",
+        |rng| grouped(&aadhaar(rng), "."),
+    ),
+    (
+        "10-digit reference number starting with 6–9",
+        None,
+        "reference {}, please check",
+        |rng| number(rng, 10, 6..=9),
+    ),
+];
+
+/// `per_case` records for each documented limit. Kept apart from [`corpus`], so they never
+/// blend into its numbers.
+pub fn known_limits(seed: u64, per_case: usize) -> Vec<Labelled> {
+    let mut rng = Rng::new(seed);
+    let mut records = Vec::new();
+    for &(name, kind, template, generate) in KNOWN_LIMITS {
+        for _ in 0..per_case {
+            let mut record = Labelled::empty(Group::KnownLimit(name));
+            let value = generate(&mut rng);
+            record.push(template, kind, &value);
+            records.push(record);
+        }
+    }
+    records
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +439,63 @@ mod tests {
         let adv = adversarial(10_000, 1);
         assert!(adv.len() >= 10_000);
         assert!(adv.bytes().all(|b| b.is_ascii_digit() || b == b' '));
+    }
+
+    #[test]
+    fn corpus_is_reproducible_and_has_the_documented_mix() {
+        let records = corpus(7, 1000);
+        assert_eq!(records, corpus(7, 1000));
+        assert_ne!(records, corpus(8, 1000));
+        assert_eq!(records.len(), 1000);
+        let positives = records.iter().filter(|r| r.group == Group::Positive);
+        assert_eq!(positives.count(), 600);
+        for (name, _) in HARD_NEGATIVES {
+            let group = Group::HardNegative(name);
+            assert_eq!(records.iter().filter(|r| r.group == group).count(), 80);
+        }
+    }
+
+    #[test]
+    fn labels_point_at_the_generated_values() {
+        for record in corpus(9, 2000) {
+            let mut end = 0;
+            for f in &record.expected {
+                assert!(f.start >= end, "sorted, no overlap: {record:?}");
+                end = f.end;
+                let value = &record.text[f.start..f.end];
+                let digits = value.bytes().filter(u8::is_ascii_digit).count();
+                match f.kind {
+                    PiiKind::Aadhaar => assert_eq!(digits, 12),
+                    PiiKind::Card => assert!((13..=19).contains(&digits)),
+                    PiiKind::Phone => assert!((10..=12).contains(&digits)),
+                    PiiKind::Pan => assert_eq!(value.len(), 10),
+                    PiiKind::Email => assert!(value.contains("@")),
+                }
+            }
+            let labelled = !record.expected.is_empty();
+            assert_eq!(labelled, record.group == Group::Positive, "{record:?}");
+        }
+    }
+
+    #[test]
+    fn digits_in_a_positive_record_are_always_labelled() {
+        for record in corpus(10, 2000) {
+            let inside = |i| {
+                record
+                    .expected
+                    .iter()
+                    .any(|f| (f.start..f.end).contains(&i))
+            };
+            let stray = record.text.bytes().enumerate();
+            let mut stray = stray.filter(|(i, b)| b.is_ascii_digit() && !inside(*i));
+            assert!(record.group != Group::Positive || stray.next().is_none());
+        }
+    }
+
+    #[test]
+    fn known_limits_cover_every_case() {
+        let records = known_limits(3, 5);
+        assert_eq!(records.len(), KNOWN_LIMITS.len() * 5);
+        assert!(records.iter().all(|r| !r.text.contains("{}")));
     }
 }

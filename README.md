@@ -20,16 +20,18 @@ the application's code.
 
 ```mermaid
 flowchart LR
-    app["Redis client"] -- "RESP over TLS 1.3<br/>X25519MLKEM768" --> proxy
+    app["Redis client"] -- "RESP over TLS 1.3<br/>X25519MLKEM768" --> auth
     subgraph proxy["PQ-Vault (Rust, tokio)"]
-        direction TB
         auth["AUTH + roles"] --> policy["Policy by key prefix"]
         policy -- allow --> up["Upstream pool"]
         policy -- redact --> detect["Detect PII, replace it"] --> up
-        policy -- encrypt --> seal["AES-256-GCM<br/>key per person"] --> up
+        policy -- encrypt --> seal["Encrypt with the person's key<br/>(AES-256-GCM)"] --> up
+        reads["Reads: decrypt, then admin gets plaintext,<br/>analyst gets masked.<br/>PQV.FORGET deletes the person's key."] -.- policy
     end
-    proxy -- RESP --> store[("blobasaur<br/>sharded SQLite")]
-    proxy --- keys[("Keystore (redb)<br/>wrapped keys")]
+    seal <-- "per-person keys,<br/>wrapped with ML-KEM-768" --> keys[("Keystore (redb)")]
+    up -- "RESP (envelopes only<br/>for encrypt rules)" --> store[("blobasaur<br/>sharded SQLite")]
+    classDef note fill:#fff8c5,stroke:#d4a72c,color:#1f2328
+    class reads note
 ```
 
 [blobasaur](https://github.com/iamd3vil/blobasaur) is a Redis-protocol blob store. The proxy

@@ -58,7 +58,7 @@ The store itself, read directly, holds only ciphertext (shortened):
 
 ```
 blobasaur> GET user:42:note
-"PQV1t^G\x9eK\xf76\xbb\x84\x05\xc2\xd0\xe4\xc9\x809\x12\x88\xf6\xd2\x12/\xa1\xfa\xe2\x9c..."
+"PQV1\xf2\xe24\x18\x1d\x8e\xfb\xa5\x8e\xdd\xb6\xce\xeb]\xb09..."
 ```
 
 Erasing the person deletes their key. Every value of theirs becomes unreadable, for everyone:
@@ -93,8 +93,9 @@ You need:
 - **Linux only:** a C compiler (`build-essential` on Debian and Ubuntu)
 - **Docker** (Docker Desktop on Windows), for blobasaur and redis-cli
 
-About five minutes. The first build is part of `cargo run` and took **71 seconds** on a Ryzen 7
-7840HS laptop, including downloading the crates.
+About five minutes. On a Ryzen 7 7840HS laptop with Windows, the commands themselves took
+about 90 seconds, of which the **first build took 71 seconds** including downloading the crates
+(blobasaur's 32 MB image was already there).
 
 **1. Start blobasaur, create the master key, run the proxy.** `.env` holds the passwords and
 the passphrase. Change the placeholders for anything but a trial.

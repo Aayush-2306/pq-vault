@@ -14,8 +14,8 @@ Proof and presentation. No change to how the proxy behaves.
   kind, false positives on hard negatives, and the documented limits (`examples/eval.rs`).
 - Leak scan: writes synthetic PII through the proxy, then searches the raw bytes of
   blobasaur's files for it (`tools/leak-scan.ps1`). It also runs as an end-to-end test.
-- Overhead benchmark, direct vs proxied, for every policy action, over plain TCP and TLS
-  (`bench/overhead.ps1`).
+- Overhead benchmark script, direct vs proxied, for every policy action, over plain TCP and
+  TLS (`bench/overhead.ps1`). The script is included, but its results aren't published yet.
 - README, MIT licence and this changelog.
 
 ### Changed
